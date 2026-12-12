@@ -1,8 +1,17 @@
 <h1 align="center"><img src="installer/assets/screenbridge.svg" width="36" height="36" align="top" alt=""> ScreenBridge</h1>
 
 <p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Версия 0.2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="Лицензия MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4" alt="Windows 10/11 x64">
+  <a href="#сборка"><img src="https://img.shields.io/badge/Rust-1.93%2B-b7410e?logo=rust&amp;logoColor=white" alt="Rust 1.93+"></a>
+  <img src="https://img.shields.io/badge/GStreamer-1.28.3-655CED" alt="GStreamer 1.28.3">
+  <img src="https://img.shields.io/badge/protocol-RTSP%2FTCP-lightgrey" alt="RTSP/TCP">
+</p>
+
+<p align="center">
   Покажите экран одного компьютера на другом в домашней сети.<br>
-  <strong>Windows 10/11 x64</strong> · Один EXE для обоих ПК · Без установки
+  <strong>Один EXE для обоих ПК · Без установки</strong>
 </p>
 
 <p align="center">
@@ -83,6 +92,8 @@
 
 Закройте все окна ScreenBridge и замените `ScreenBridge.exe` на обоих ПК.
 При запуске программа проверит и распакует нужные файлы.
+Чтобы сверить версии на двух ПК, откройте свойства `ScreenBridge.exe`
+в Проводнике и найдите "Версия продукта" на вкладке "Подробно".
 
 </details>
 

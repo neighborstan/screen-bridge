@@ -10,7 +10,15 @@ fn main() {
         println!("cargo:rustc-cfg=bundled");
     }
 
-    embed_resource::compile("portable.rc", embed_resource::NONE)
+    // У Windows версия файла хранится как четыре числа. Строка также
+    // сохраняет суффикс предварительной версии из Cargo.
+    let version = [
+        concat!("SB_MAJOR=", env!("CARGO_PKG_VERSION_MAJOR")),
+        concat!("SB_MINOR=", env!("CARGO_PKG_VERSION_MINOR")),
+        concat!("SB_PATCH=", env!("CARGO_PKG_VERSION_PATCH")),
+        concat!("SB_VERSION=\"", env!("CARGO_PKG_VERSION"), "\""),
+    ];
+    embed_resource::compile("portable.rc", version)
         .manifest_required()
         .expect("не удалось собрать ресурсы ScreenBridge через Windows SDK");
 }

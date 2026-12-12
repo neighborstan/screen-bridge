@@ -191,30 +191,6 @@ function Stop-MissingInnoSetup {
     throw "Install Inno Setup 6 or pass -InnoSetupCompiler."
 }
 
-function Read-WorkspaceVersion {
-    param(
-        [string]$CargoTomlPath
-    )
-
-    $inWorkspacePackage = $false
-    foreach ($line in Get-Content -Path $CargoTomlPath) {
-        if ($line -match "^\[workspace\.package\]") {
-            $inWorkspacePackage = $true
-            continue
-        }
-
-        if ($inWorkspacePackage -and $line -match "^\[") {
-            break
-        }
-
-        if ($inWorkspacePackage -and $line -match "^\s*version\s*=\s*""([^""]+)""") {
-            return $Matches[1]
-        }
-    }
-
-    throw "workspace.package.version was not found in Cargo.toml."
-}
-
 function Assert-RequiredPath {
     param(
         [string]$Path,
@@ -259,6 +235,7 @@ if (-not $SkipCargoBuild) {
 
 $gstreamerRoot = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
 $version = Read-WorkspaceVersion -CargoTomlPath (Join-Path -Path $projectRoot -ChildPath "Cargo.toml")
+$fileVersion = ($version -split "[-+]", 2)[0]
 
 Assert-RequiredPath -Path (Join-Path -Path $projectRoot -ChildPath "target\release\screen-bridge-host.exe") -Description "Host release executable"
 Assert-RequiredPath -Path (Join-Path -Path $projectRoot -ChildPath "target\release\screen-bridge-viewer.exe") -Description "Viewer release executable"
@@ -281,6 +258,7 @@ $arguments = @(
     "/DGStreamerRoot=$gstreamerRoot",
     "/DVcRedistDir=$crt",
     "/DAppVersion=$version",
+    "/DFileVersion=$fileVersion",
     $installerScript
 )
 
@@ -289,4 +267,6 @@ if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compiler failed."
 }
 
+$setup = Join-Path $distDirectory "ScreenBridge-$version-windows-x64-setup.exe"
+Assert-ScreenBridgeVersion -Path $setup -Version $version
 Write-Host "Installer artifacts were written to $distDirectory."

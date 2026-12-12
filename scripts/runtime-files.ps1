@@ -1,3 +1,40 @@
+function Read-WorkspaceVersion {
+    param(
+        [string]$CargoTomlPath
+    )
+
+    $inWorkspacePackage = $false
+    foreach ($line in Get-Content -Path $CargoTomlPath) {
+        if ($line -match "^\[workspace\.package\]") {
+            $inWorkspacePackage = $true
+            continue
+        }
+
+        if ($inWorkspacePackage -and $line -match "^\[") {
+            break
+        }
+
+        if ($inWorkspacePackage -and $line -match "^\s*version\s*=\s*""([^""]+)""") {
+            return $Matches[1]
+        }
+    }
+
+    throw "workspace.package.version was not found in Cargo.toml."
+}
+
+function Assert-ScreenBridgeVersion {
+    param([string]$Path, [string]$Version)
+
+    $info = (Get-Item -LiteralPath $Path -ErrorAction Stop).VersionInfo
+    $numeric = [version](($Version -split "[-+]", 2)[0] + ".0")
+    # Inno Setup дополняет текстовые значения пробелами до фиксированной длины.
+    if (([string]$info.ProductVersion).Trim() -cne $Version -or
+        ([string]$info.FileVersion).Trim() -cne $Version -or
+        $info.ProductVersionRaw -ne $numeric -or $info.FileVersionRaw -ne $numeric) {
+        throw "Expected ScreenBridge $Version in Windows file properties at $Path."
+    }
+}
+
 function Resolve-VcRedistDirectory {
     param([string]$Directory)
 

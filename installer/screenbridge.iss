@@ -20,6 +20,8 @@
 AppId={{8570E7BB-879A-4D88-8E63-D91D09B37F38}
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#FileVersion}
+VersionInfoTextVersion={#AppVersion}
 AppPublisher=ScreenBridge contributors
 DefaultDirName={localappdata}\Programs\ScreenBridge
 DefaultGroupName=ScreenBridge

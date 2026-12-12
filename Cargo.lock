@@ -990,7 +990,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "screen-bridge-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "if-addrs",
  "ipnet",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "screen-bridge-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "screen-bridge-portable"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clipboard-win",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "screen-bridge-viewer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",

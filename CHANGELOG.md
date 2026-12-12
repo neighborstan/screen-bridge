@@ -6,8 +6,11 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
 
+- Номер версии в свойствах `ScreenBridge.exe` и установщика Windows.
 - Кнопки копирования IP и ключа сеанса на Host и вставки обоих значений
   в Viewer в portable-версии.
 - Один переносимый `ScreenBridge.exe` с выбором Host или Viewer, разовым

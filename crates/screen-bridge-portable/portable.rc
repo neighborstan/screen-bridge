@@ -1,1 +1,23 @@
 1 ICON "../../installer/assets/screenbridge.ico"
+
+1 VERSIONINFO
+FILEVERSION SB_MAJOR,SB_MINOR,SB_PATCH,0
+PRODUCTVERSION SB_MAJOR,SB_MINOR,SB_PATCH,0
+FILEOS 0x00040004L
+FILETYPE 0x00000001L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "ScreenBridge"
+            VALUE "FileVersion", SB_VERSION
+            VALUE "ProductName", "ScreenBridge"
+            VALUE "ProductVersion", SB_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

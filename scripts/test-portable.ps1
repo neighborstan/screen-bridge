@@ -5,6 +5,8 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+. "$PSScriptRoot\runtime-files.ps1"
+
 function Assert-PortableExecutable {
     param([string]$Path)
 
@@ -214,6 +216,9 @@ if (-not $IsWindows) {
 $project = Split-Path -Path $PSScriptRoot -Parent
 $artifact = Join-Path -Path $project -ChildPath "dist\ScreenBridge.exe"
 Assert-PortableExecutable $artifact
+$version = Read-WorkspaceVersion -CargoTomlPath (Join-Path $project "Cargo.toml")
+Assert-ScreenBridgeVersion -Path $artifact -Version $version
+Write-Host "[PASS] Windows file and product versions match ScreenBridge $version."
 $target = [IO.Directory]::CreateDirectory((Join-Path -Path $project -ChildPath "target"))
 if ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw "Refusing to test in a linked target directory."
