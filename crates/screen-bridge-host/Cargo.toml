@@ -16,5 +16,6 @@ ctrlc.workspace = true
 glib.workspace = true
 gstreamer.workspace = true
 gstreamer-rtsp-server.workspace = true
+ipnet.workspace = true
 screen-bridge-core.workspace = true
 tracing.workspace = true

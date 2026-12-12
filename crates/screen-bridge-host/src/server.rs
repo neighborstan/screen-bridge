@@ -13,6 +13,7 @@ use gstreamer_rtsp_server::{
     RTSPSessionPool,
 };
 use screen_bridge_core::config::{SecurityConfig, ServerConfig, StopMode};
+use screen_bridge_core::windows_network::NetworkWatch;
 
 use crate::auth;
 use crate::peer_ip::{self, PeerAddress};
@@ -88,29 +89,44 @@ impl HostServer {
         &self.stream_path
     }
 
-    pub(crate) fn run_until_stopped(self, mode: StopMode) -> Result<()> {
+    pub(crate) fn run_until_stopped(
+        self,
+        mode: StopMode,
+        network: Option<NetworkWatch>,
+    ) -> Result<()> {
         let stop_loop = self.main_loop.clone();
-        match mode {
-            StopMode::CtrlC => ctrlc::set_handler(move || {
-                println!("Shutting down ScreenBridge host...");
-                tracing::info!("Ctrl+C received; shutting down host");
-                stop_loop.quit();
-            })
-            .context("не удалось установить Ctrl+C handler")?,
-            StopMode::Launcher(closed) => {
-                // Запрос остановки мог прийти еще до запуска цикла GLib.
-                glib::timeout_add_local(Duration::from_millis(100), move || {
-                    if matches!(closed.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-                        return glib::ControlFlow::Continue;
-                    }
+        let closed = match mode {
+            StopMode::CtrlC => {
+                ctrlc::set_handler(move || {
+                    println!("Shutting down ScreenBridge host...");
+                    tracing::info!("Ctrl+C received; shutting down host");
                     stop_loop.quit();
-                    glib::ControlFlow::Break
-                });
+                })
+                .context("не удалось установить Ctrl+C handler")?;
+                None
             }
-        }
+            StopMode::Launcher(closed) => Some(closed),
+        };
+        let stop_loop = self.main_loop.clone();
+        let network = network.map(std::rc::Rc::new);
+        let watched = network.clone();
+        let timer = glib::timeout_add_local(Duration::from_millis(100), move || {
+            if closed.as_ref().is_some_and(|rx| {
+                !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+            }) || watched.as_ref().is_some_and(|watch| !watch.unchanged())
+            {
+                stop_loop.quit();
+            }
+            glib::ControlFlow::Continue
+        });
 
         self.main_loop.run();
+        timer.remove();
         self.source_id.remove();
+        if network.is_some_and(|watch| !watch.unchanged()) {
+            tracing::warn!("Host stopped because the network changed or could not be verified");
+            anyhow::bail!("[NETWORK_CHANGED] Показ остановлен. Повторно проверьте частную сеть.");
+        }
         tracing::info!("ScreenBridge host stopped");
         Ok(())
     }

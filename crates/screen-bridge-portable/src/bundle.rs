@@ -1,11 +1,12 @@
 //! Подготовка локальной копии встроенных приложений и библиотек GStreamer.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File, Metadata};
-use std::io::{self, Cursor, ErrorKind, Read};
+use std::fs::{self, File, Metadata, TryLockError};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
@@ -19,54 +20,125 @@ const REQUIRED: &[&str] = &[
 ];
 const PLUGINS: &str = "lib/gstreamer-1.0";
 const EMPTY_GIO: &str = "empty-gio-modules";
-const MAX_COPIES: u8 = 8;
 const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
 
-/// Возвращает проверенный каталог с Host, Viewer и их библиотеками.
-pub(crate) fn prepare(payload: &[u8], cache: &Path) -> Result<PathBuf> {
+mod cache;
+
+use cache::{lock_file, pin, publish, Tree, STAMP};
+
+/// Путь остается закреплен за этой версией, пока открыто хотя бы одно окно.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    root: PathBuf,
+    _active: File,
+    tree: Tree,
+}
+
+impl AsRef<Path> for Prepared {
+    fn as_ref(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Prepared {
+    /// Перед запуском роли проверяет, не добавился ли файл в закрепленный комплект.
+    pub(crate) fn verify_layout(&self) -> Result<()> {
+        let current = Tree::open(&self.root).with_context(|| damaged(&self.root))?;
+        ensure!(self.tree.same_layout(&current), "{}", damaged(&self.root));
+        Ok(())
+    }
+}
+
+/// Проверяет комплект перед запуском. Обновляет только свободный и целый current.
+pub(crate) fn prepare(payload: &[u8], cache: &Path) -> Result<Prepared> {
     let mut archive = ZipArchive::new(Cursor::new(payload)).context("Поврежден встроенный ZIP")?;
     let layout = Layout::inspect(&mut archive)?;
-    let id = format!("{:x}", Sha256::digest(payload));
+    let id: [u8; 32] = Sha256::digest(payload).into();
     let _lock =
         lock_cache(cache).with_context(|| format!("Не удалось открыть кеш {}", cache.display()))?;
+    let active = lock_file(&cache.join(".active.lock"))?;
+    let root = cache.join("current");
 
-    // Предыдущую копию может использовать другой процесс. Поврежденные и чужие
-    // каталоги не исправляем на месте и не удаляем.
-    for copy in 0..MAX_COPIES {
-        let target = if copy == 0 {
-            cache.join(&id)
-        } else {
-            cache.join(format!("{id}-{copy}"))
-        };
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                if meta.is_dir() && !is_link(&meta) && layout.matches(&target, &mut archive)? {
-                    return Ok(target);
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let staging = tempfile::Builder::new()
-                    .prefix(".unpack-")
-                    .tempdir_in(cache)?;
-                layout.unpack(staging.path(), &mut archive)?;
-                ensure!(
-                    layout.has_exact_tree(staging.path())?,
-                    "Состав распакованных файлов изменился"
-                );
-                fs::rename(staging.path(), &target)
-                    .context("Не удалось сохранить распакованные файлы")?;
-                let _ = staging.keep();
-                return Ok(target);
-            }
-            Err(error) => return Err(error.into()),
+    let existing = match fs::symlink_metadata(&root) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() && !is_link(&meta),
+                "Небезопасный путь {}",
+                root.display()
+            );
+            Some(Tree::read_stamp(&root).with_context(|| damaged(&root))?)
         }
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut verified = None;
+    if existing.as_ref().is_none_or(|stamp| stamp[..32] != id) {
+        active
+            .try_lock()
+            .context("Закройте все открытые окна ScreenBridge перед сменой версии")?;
+        let previous = if let Some(old) = &existing {
+            // Отпечаток разрешает только перенос старой версии. Для запуска всегда
+            // сверяем каждый файл с содержимым встроенного ZIP.
+            let mut previous = Tree::open(&root).with_context(|| damaged(&root))?;
+            ensure!(
+                previous
+                    .check(&old[..32], None)
+                    .with_context(|| damaged(&root))?
+                    == *old,
+                "{}",
+                damaged(&root)
+            );
+            Some(previous)
+        } else {
+            None
+        };
+        let staging = tempfile::Builder::new()
+            .prefix(".unpack-")
+            .tempdir_in(cache)?
+            .keep();
+        layout.unpack(&staging, &mut archive)?;
+        let mut tree = Tree::open(&staging)?;
+        let stamp = tree.check(&id, Some((&layout, &mut archive)))?;
+        File::create_new(staging.join(STAMP))?.write_all(&stamp)?;
+        if let Some(old) = &previous {
+            ensure!(old.same_layout(&Tree::open(&root)?), "{}", damaged(&root));
+        }
+        drop(tree);
+        drop(previous);
+        publish(cache, &staging, &root, existing.is_some())?;
+        verified = Some(stamp);
+        // .prepare.lock исключает второй запуск между отпусканием и захватом блокировки.
+        active.unlock()?;
     }
-    bail!(
-        "В кеше {} нет исправной копии ScreenBridge. Проверьте содержимое папки",
-        cache.display()
+    active
+        .try_lock_shared()
+        .context("Кеш ScreenBridge занят обновлением")?;
+    let mut tree = Tree::open(&root).with_context(|| damaged(&root))?;
+    // При первой распаковке уже сверили staging с ZIP. После переноса
+    // сравниваем отпечаток с тем, который остался в памяти до переименования.
+    let expected = if let Some(stamp) = verified {
+        ensure!(tree.check(&id, None)? == stamp, "{}", damaged(&root));
+        stamp
+    } else {
+        tree.check(&id, Some((&layout, &mut archive)))
+            .with_context(|| damaged(&root))?
+    };
+    ensure!(Tree::read_stamp(&root)? == expected, "{}", damaged(&root));
+    Ok(Prepared {
+        root,
+        _active: active,
+        tree,
+    })
+}
+
+fn damaged(path: &Path) -> String {
+    format!(
+        "Не удалось подтвердить целостность {}. Закройте ScreenBridge и проверьте содержимое папки",
+        path.display()
     )
 }
 
@@ -103,27 +175,19 @@ fn lock_cache(cache: &Path) -> Result<File> {
         );
     }
 
-    let path = cache.join(".prepare.lock");
-    match fs::symlink_metadata(&path) {
-        Ok(meta) => ensure!(
-            meta.is_file() && !is_link(&meta),
-            "Неверный файл блокировки кеша"
-        ),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    let file = lock_file(&cache.join(".prepare.lock"))?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(error).context("Не удалось дождаться подготовки другого окна")
+            }
+        }
     }
-    let mut options = File::options();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT, разрешаем совместное чтение и запись без удаления.
-        options.custom_flags(0x0020_0000).share_mode(0x0000_0003);
-    }
-    let file = options.open(path)?;
-    ensure!(!is_link(&file.metadata()?), "Неверный файл блокировки кеша");
-    file.lock()?;
-    Ok(file)
 }
 
 struct Layout {
@@ -155,8 +219,12 @@ impl Layout {
             );
             let path = PathBuf::from(name);
             ensure!(
-                !path.starts_with(EMPTY_GIO),
-                "Каталог GIO должен быть пустым"
+                !path.starts_with(EMPTY_GIO)
+                    && !name
+                        .split('/')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(STAMP)),
+                "Служебное имя во встроенном ZIP"
             );
             if REQUIRED.contains(&name) || path.parent() == Some(Path::new(PLUGINS)) {
                 ensure!(entry.size() > 0, "Пустой файл во встроенном ZIP {name}");
@@ -203,8 +271,11 @@ impl Layout {
     fn unpack(&self, root: &Path, archive: &mut Archive<'_>) -> Result<()> {
         // BTreeSet перечисляет родителя раньше потомков. Каждый каталог и файл
         // создаем с нуля, не открывая существующие объекты для записи.
+        let mut directories = vec![pin(root, true)?];
         for dir in &self.dirs {
-            fs::create_dir(root.join(dir))?;
+            let path = root.join(dir);
+            fs::create_dir(&path)?;
+            directories.push(pin(&path, true)?);
         }
         for (path, &index) in &self.files {
             let entry = archive.by_index(index)?;
@@ -215,61 +286,6 @@ impl Layout {
             ensure!(copied == size, "Поврежден файл {}", path.display());
         }
         Ok(())
-    }
-
-    fn has_exact_tree(&self, root: &Path) -> Result<bool> {
-        let mut count = 0;
-        let mut pending = vec![PathBuf::new()];
-        while let Some(dir) = pending.pop() {
-            for entry in fs::read_dir(root.join(&dir))? {
-                let entry = entry?;
-                let meta = entry.metadata()?;
-                let path = dir.join(entry.file_name());
-                if is_link(&meta) {
-                    return Ok(false);
-                }
-                if meta.is_dir() && self.dirs.contains(&path) {
-                    pending.push(path);
-                } else if !meta.is_file() || !self.files.contains_key(&path) {
-                    return Ok(false);
-                }
-                count += 1;
-            }
-        }
-        Ok(count == self.dirs.len() + self.files.len())
-    }
-
-    fn matches(&self, root: &Path, archive: &mut Archive<'_>) -> Result<bool> {
-        if !self.has_exact_tree(root)? {
-            return Ok(false);
-        }
-        // Проверяем содержимое непосредственно по встроенным байтам, даже если
-        // при подмене сохранились размер, время изменения и контрольная сумма ZIP.
-        let mut expected = vec![0; 65536];
-        let mut actual = vec![0; 65536];
-        for (path, &index) in &self.files {
-            let mut entry = archive.by_index(index)?;
-            let mut file = File::open(root.join(path))?;
-            let size = entry.size();
-            if file.metadata()?.len() != size {
-                return Ok(false);
-            }
-            let mut compared = 0;
-            loop {
-                let len = entry.read(&mut expected)?;
-                if len == 0 {
-                    break;
-                }
-                compared += len as u64;
-                ensure!(compared <= size, "Поврежден файл {}", path.display());
-                file.read_exact(&mut actual[..len])?;
-                if expected[..len] != actual[..len] {
-                    return Ok(false);
-                }
-            }
-            ensure!(compared == size, "Поврежден файл {}", path.display());
-        }
-        Ok(true)
     }
 }
 
@@ -299,7 +315,6 @@ fn valid_component(part: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use std::sync::Barrier;
     use std::thread;
 
@@ -327,53 +342,121 @@ mod tests {
     }
 
     #[test]
-    fn reuse_complete_copy_and_keep_different_versions_separate() {
-        // Given
+    fn version_change_waits_for_every_window_and_preserves_the_host_path() {
         let temp = tempdir().unwrap();
         let cache = temp.path().join("Кеш с пробелами").join("runtime");
         let payload = complete();
         let next = package(&[REQUIRED, &[PLUGIN, "bin/new.dll"]].concat());
 
-        // When
         let first = prepare(&payload, &cache).unwrap();
         let reused = prepare(&payload, &cache).unwrap();
-        let second = prepare(&next, &cache).unwrap();
+        let path = first.as_ref().join(REQUIRED[0]);
+        assert_eq!(path, cache.join("current").join(REQUIRED[0]));
+        assert_eq!(reused.as_ref(), first.as_ref());
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 3); // current и две блокировки.
+        assert!(prepare(&next, &cache)
+            .unwrap_err()
+            .to_string()
+            .contains("Закройте"));
+        drop(first);
+        assert!(prepare(&next, &cache).is_err());
+        assert!(!reused.as_ref().join("bin/new.dll").exists());
+        drop(reused);
 
-        // Then
-        assert_eq!(first, cache.join(format!("{:x}", Sha256::digest(&payload))));
-        assert_eq!(reused, first);
-        assert_ne!(first, second);
-        assert!(second.join("bin/new.dll").is_file());
-        assert_eq!(fs::read(first.join(PLUGIN)).unwrap(), PLUGIN.as_bytes());
-        assert_eq!(fs::read_dir(first.join(EMPTY_GIO)).unwrap().count(), 0);
+        let second = prepare(&next, &cache).unwrap();
+        assert_eq!(second.as_ref().join(REQUIRED[0]), path);
+        assert!(second.as_ref().join("bin/new.dll").is_file());
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 4);
+        assert!(fs::read_dir(cache).unwrap().any(|entry| {
+            let path = entry.unwrap().path();
+            path.join("current").join(PLUGIN).is_file()
+        }));
     }
 
     #[test]
-    fn rebuild_without_overwriting_incomplete_modified_or_extra_files() {
-        // Given
+    fn modified_runtime_is_never_replaced_or_executed() {
+        let payload = complete();
+        let next = package(&[REQUIRED, &[PLUGIN, "bin/new.dll"]].concat());
+        for path in [PLUGIN, STAMP, EMPTY_GIO, "bin/extra.dll", REQUIRED[0]] {
+            let cache = tempdir().unwrap();
+            let root = prepare(&payload, cache.path()).unwrap().as_ref().to_owned();
+            let target = root.join(path);
+            match path {
+                EMPTY_GIO => fs::remove_dir(&target).unwrap(),
+                STAMP => fs::write(&target, [0; 64]).unwrap(),
+                PLUGIN => fs::write(&target, vec![b'X'; PLUGIN.len()]).unwrap(),
+                "bin/extra.dll" => fs::write(&target, b"keep").unwrap(),
+                _ => fs::remove_file(&target).unwrap(),
+            }
+            let before = fs::read(&target).ok();
+            assert!(prepare(&payload, cache.path()).is_err());
+            assert!(prepare(&next, cache.path()).is_err());
+            assert!(!root.join("bin/new.dll").exists());
+            assert_eq!(fs::read(&target).ok(), before);
+        }
+    }
+
+    #[test]
+    fn publishing_error_restores_the_original_current() {
         let cache = tempdir().unwrap();
         let payload = complete();
-        let first = prepare(&payload, cache.path()).unwrap();
-        let changed = vec![b'X'; PLUGIN.len()];
-        fs::write(first.join(PLUGIN), &changed).unwrap();
+        let root = prepare(&payload, cache.path()).unwrap().as_ref().to_owned();
+        assert!(publish(cache.path(), &cache.path().join("missing"), &root, true).is_err());
+        assert!(root.join(PLUGIN).is_file());
+        assert!(prepare(&payload, cache.path()).is_ok());
+    }
 
-        // When
-        let second = prepare(&payload, cache.path()).unwrap();
-        fs::remove_dir(second.join(EMPTY_GIO)).unwrap();
-        let third = prepare(&payload, cache.path()).unwrap();
-        fs::write(third.join("bin/extra.dll"), b"keep").unwrap();
-        let fourth = prepare(&payload, cache.path()).unwrap();
-        fs::remove_file(fourth.join(REQUIRED[0])).unwrap();
-        let restored = prepare(&payload, cache.path()).unwrap();
+    #[test]
+    fn unrecognized_current_and_nonempty_lock_are_preserved() {
+        for name in ["current", ".prepare.lock", ".active.lock"] {
+            let cache = tempdir().unwrap();
+            let path = cache.path().join(name);
+            fs::write(&path, "keep").unwrap();
+            assert!(prepare(&complete(), cache.path()).is_err());
+            assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+        }
+    }
 
-        // Then
-        assert_eq!(fs::read(first.join(PLUGIN)).unwrap(), changed);
-        assert!(!second.join(EMPTY_GIO).exists());
-        assert_eq!(fs::read(third.join("bin/extra.dll")).unwrap(), b"keep");
-        assert!(!fourth.join(REQUIRED[0]).exists());
-        assert_eq!(fs::read(restored.join(PLUGIN)).unwrap(), PLUGIN.as_bytes());
-        assert!(restored.join(REQUIRED[0]).is_file());
-        assert_eq!(prepare(&payload, cache.path()).unwrap(), restored);
+    #[cfg(windows)]
+    #[test]
+    fn running_window_pins_the_host_and_stamp_against_replacement() {
+        let cache = tempdir().unwrap();
+        let active = prepare(&complete(), cache.path()).unwrap();
+        for name in [REQUIRED[0], STAMP] {
+            let path = active.as_ref().join(name);
+            assert!(fs::write(&path, "changed").is_err());
+            assert!(fs::remove_file(path).is_err());
+        }
+        active.verify_layout().unwrap();
+        fs::write(active.as_ref().join("bin/added.dll"), b"keep").unwrap();
+        assert!(active.verify_layout().is_err());
+        drop(active);
+        for name in [REQUIRED[0], STAMP] {
+            File::options()
+                .write(true)
+                .open(cache.path().join("current").join(name))
+                .unwrap();
+        }
+        cache.close().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_windows_executable_can_start() {
+        use std::os::windows::process::CommandExt;
+
+        // Запускаем только список тестов этого бинарника, без открытия приложения.
+        let exe = std::env::current_exe().unwrap();
+        let _guard = pin(&exe, false).unwrap();
+        let listed = std::process::Command::new(&exe)
+            .arg("--list")
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(listed.status.success());
+        assert!(
+            String::from_utf8_lossy(&listed.stdout).contains("pinned_windows_executable_can_start")
+        );
     }
 
     #[test]
@@ -413,9 +496,10 @@ mod tests {
 
         // Then
         assert!(result.is_err());
-        assert!(fs::read_dir(cache.path())
-            .unwrap()
-            .all(|e| e.unwrap().file_name() == ".prepare.lock"));
+        assert!(!cache.path().join("current").exists());
+        assert!(prepare(&complete(), cache.path()).is_ok());
+        assert!(prepare(&payload, cache.path()).is_err());
+        assert!(cache.path().join("current").join(PLUGIN).is_file());
         assert!(prepare(&complete(), cache.path()).is_ok());
     }
 
@@ -424,12 +508,14 @@ mod tests {
         let cache = tempdir().unwrap();
         let payload = complete();
         let occupied = cache.path().join(format!("{:x}", Sha256::digest(&payload)));
-        fs::write(&occupied, b"preserve").unwrap();
+        fs::create_dir(&occupied).unwrap();
+        let legacy = occupied.join("old.txt");
+        fs::write(&legacy, b"preserve").unwrap();
 
         let restored = prepare(&payload, cache.path()).unwrap();
 
-        assert!(restored.join(PLUGIN).is_file());
-        assert_eq!(fs::read(occupied).unwrap(), b"preserve");
+        assert!(restored.as_ref().join(PLUGIN).is_file());
+        assert_eq!(fs::read(legacy).unwrap(), b"preserve");
     }
 
     #[test]
@@ -452,6 +538,8 @@ mod tests {
             "bin/GSTREAMER-1.0-0.dll",
             "bin",
             "empty-gio-modules/sidecar.dll",
+            STAMP,
+            ".ScreenBridge-v1/extra.dll",
         ] {
             let payload = package(&[REQUIRED, &[PLUGIN, invalid]].concat());
             assert!(prepare(&payload, cache.path()).is_err(), "{invalid}");
@@ -489,7 +577,8 @@ mod tests {
                     })
                 })
                 .collect();
-            let paths: HashSet<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let copies: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let paths: HashSet<_> = copies.iter().map(AsRef::as_ref).collect();
             assert_eq!(paths.len(), 1);
         });
     }

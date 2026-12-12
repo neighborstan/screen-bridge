@@ -3,8 +3,8 @@
 use std::net::Ipv4Addr;
 
 use anyhow::{bail, ensure, Context, Result};
-use if_addrs::{IfAddr, IfOperStatus};
 use ipnet::Ipv4Net;
+use screen_bridge_portable::is_home_network;
 
 // 32 символа без похожих 0/O и 1/I. Каждому символу соответствуют ровно 5 бит.
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -29,35 +29,7 @@ pub(crate) struct Session {
     pub role: Role,
     pub address: Ipv4Addr,
     key: String,
-    network: Ipv4Net,
-}
-
-/// Пары из названия интерфейса и IPv4 с фактической длиной префикса.
-pub(crate) fn interfaces() -> Result<Vec<(String, Ipv4Net)>> {
-    let mut choices = Vec::new();
-    for adapter in if_addrs::get_if_addrs()? {
-        let IfAddr::V4(v4) = adapter.addr else {
-            continue;
-        };
-        if adapter.oper_status != IfOperStatus::Up || adapter.is_p2p {
-            continue;
-        }
-        let network = Ipv4Net::new(v4.ip, v4.prefixlen)?;
-        if is_home_network(network) {
-            choices.push((format!("{}  /  {}", v4.ip, adapter.name), network));
-        }
-    }
-    choices.sort_by_key(|(_, net)| net.addr());
-    choices.dedup_by_key(|(_, net)| net.addr());
-    choices.push((
-        "127.0.0.1  /  Только этот ПК".into(),
-        Ipv4Net::new(Ipv4Addr::LOCALHOST, 32)?,
-    ));
-    Ok(choices)
-}
-
-fn is_home_network(net: Ipv4Net) -> bool {
-    net.network().is_private() && net.broadcast().is_private() && net.prefix_len() < 32
+    pub(crate) network: Ipv4Net,
 }
 
 impl Session {

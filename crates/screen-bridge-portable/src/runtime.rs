@@ -10,13 +10,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
+use screen_bridge_core::net::Subnet;
+use screen_bridge_portable::{authorize, Confirmation};
 
 use crate::session::{Role, Session};
+
+mod preference;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(crate) struct Runtime {
-    root: PathBuf,
+    root: crate::bundle::Prepared,
     data: PathBuf,
 }
 
@@ -34,8 +38,13 @@ pub(crate) fn prepare() -> Result<Runtime> {
 }
 
 impl Runtime {
+    pub(crate) fn preferred_network(&self) -> Option<ipnet::Ipv4Net> {
+        preference::load(&self.data)
+    }
+
     fn command(&self, role: Role) -> Result<Command> {
-        let bin = self.root.join("bin");
+        self.root.verify_layout()?;
+        let bin = self.root.as_ref().join("bin");
         let mut cmd = Command::new(bin.join(role.file_name()));
         // Сканер плагинов находится в libexec. Его дочернему процессу нужен
         // каталог bin с DLL из того же комплекта, даже на ПК без GStreamer.
@@ -84,10 +93,37 @@ impl Runtime {
         &self,
         session: Session,
         stop: Receiver<()>,
+        prompt: impl FnOnce(Confirmation),
         ready: impl FnOnce() + Send + 'static,
     ) -> Result<()> {
-        let mut child = self
-            .command(session.role)?
+        let mut command = self.command(session.role)?;
+        let mut preference = None;
+        if session.role == Role::Host && !session.address.is_loopback() {
+            let cancelled =
+                || !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+            let network = authorize(
+                std::path::Path::new(command.get_program()),
+                session.network,
+                screen_bridge_core::config::ServerConfig::default().port,
+                &Subnet::V4(session.network.trunc()),
+                None,
+                prompt,
+                cancelled,
+            )?;
+            if cancelled() {
+                return Ok(());
+            }
+            self.root.verify_layout()?;
+            preference = Some((
+                self.data.clone(),
+                preference::fingerprint(session.network, &network.id),
+            ));
+            command
+                .env("SCREENBRIDGE_HOME_NETWORK", network.id)
+                .env("SCREENBRIDGE_HOME_ADAPTER", network.alias)
+                .env("SCREENBRIDGE_HOME_PREFIX", network.prefix.to_string());
+        }
+        let mut child = command
             .args(["--config", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -105,6 +141,11 @@ impl Runtime {
                 ) {
                     if let Some(notify) = ready.take() {
                         notify();
+                        // Запоминаем только сеть, в которой Host действительно
+                        // запустился. Сбой сохранения не прерывает показ.
+                        if let Some((dir, digest)) = preference.take() {
+                            let _ = preference::save(&dir, &digest);
+                        }
                     }
                 }
             }
@@ -160,7 +201,9 @@ fn supervise(child: &mut Child, config: &str, stop: Receiver<()>) -> Result<bool
 
 // Не пересылаем в окно необработанный вывод сторонних библиотек.
 fn explanation(line: &str) -> Option<&'static str> {
-    if line.contains("RTSP authentication") {
+    if line.contains("[NETWORK_CHANGED]") {
+        Some("Показ остановлен. Windows не подтвердила прежнюю частную сеть. Выберите сеть заново.")
+    } else if line.contains("RTSP authentication") {
         Some("Host отклонил ключ. Введите ключ текущего сеанса.")
     } else if line.contains("[TCP_REFUSED]") {
         Some("Получен отказ. Запустите Host и сверьте адрес. Кнопка проверки работает без ключа.")
