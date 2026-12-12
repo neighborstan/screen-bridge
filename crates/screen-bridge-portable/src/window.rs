@@ -1,7 +1,7 @@
 //! Окно остается открытым на все время показа. Распаковку и ожидание роли
 //! выполняем вне потока интерфейса.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -17,6 +17,7 @@ enum Update {
     Prepared,
     Started(Role),
     Finished(Result<()>),
+    Checked(Result<String>),
     Failed(String),
 }
 
@@ -24,20 +25,27 @@ struct App {
     window: nwg::Window,
     notice: nwg::Notice,
     adapter: nwg::ComboBox<String>,
-    networks: Vec<(String, Ipv4Net)>,
+    networks: RefCell<Vec<(String, Ipv4Net)>>,
     address: nwg::TextInput,
     host_key: nwg::TextInput,
     viewer_key: nwg::TextInput,
     host: nwg::Button,
     viewer: nwg::Button,
+    check_host: nwg::Button,
+    check_viewer: nwg::Button,
     stop: nwg::Button,
     status: nwg::Label,
     cancel: RefCell<Option<Sender<()>>>,
+    cancel_check: RefCell<Option<Sender<()>>>,
+    active: Cell<Option<Role>>,
     _labels: Vec<nwg::Label>,
     _heading: nwg::Font,
 }
 
-type Request = (Session, Receiver<()>);
+enum Request {
+    Start(Session, Receiver<()>),
+    Check(Session, Receiver<()>),
+}
 
 pub(crate) fn run() -> Result<()> {
     nwg::init()?;
@@ -56,18 +64,35 @@ pub(crate) fn run() -> Result<()> {
             Err(error) => return notify(Update::Failed(format!("{error:#}"))),
         };
         notify(Update::Prepared);
-        for (session, stop) in requests {
-            let role = session.role;
-            let progress = notify.clone();
-            let result = runtime.run(session, stop, move || progress(Update::Started(role)));
-            notify(Update::Finished(result));
-        }
+        // Диагностика Host доступна и во время показа. Завершаем оба
+        // дочерних процесса до выхода, в том числе при закрытии окна.
+        thread::scope(|scope| {
+            for request in requests {
+                match request {
+                    Request::Start(session, stop) => {
+                        let runtime = &runtime;
+                        let finished = notify.clone();
+                        let progress = notify.clone();
+                        scope.spawn(move || {
+                            let role = session.role;
+                            let result =
+                                runtime.run(session, stop, move || progress(Update::Started(role)));
+                            finished(Update::Finished(result));
+                        });
+                    }
+                    Request::Check(session, stop) => {
+                        notify(Update::Checked(runtime.diagnose(session, stop)))
+                    }
+                }
+            }
+        });
     });
 
     let ui = Rc::clone(&app);
     let handler =
         nwg::full_bind_event_handler(&app.window.handle, move |event, _, control| match event {
             Event::OnWindowClose if control == ui.window.handle => {
+                ui.cancel_check.take();
                 ui.stop_session();
                 nwg::stop_thread_dispatch();
             }
@@ -77,6 +102,18 @@ pub(crate) fn run() -> Result<()> {
                 }
             }
             Event::OnButtonClick if control == ui.stop.handle => ui.stop_session(),
+            Event::OnComboBoxDropdown if control == ui.adapter.handle => {
+                if let Err(error) = ui.refresh_networks() {
+                    ui.status.set_text(&error.to_string());
+                }
+            }
+            Event::OnButtonClick
+                if control == ui.check_host.handle || control == ui.check_viewer.handle =>
+            {
+                if let Err(error) = ui.start_check(&start, control == ui.check_host.handle) {
+                    ui.status.set_text(&error.to_string());
+                }
+            }
             Event::OnButtonClick if control == ui.host.handle || control == ui.viewer.handle => {
                 if let Err(error) = ui.start_session(&start, control == ui.host.handle) {
                     ui.status.set_text(&error.to_string());
@@ -112,7 +149,7 @@ impl App {
         nwg::Window::builder()
             .title("ScreenBridge")
             .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX)
-            .size((690, 390))
+            .size((690, 440))
             .center(true)
             .build(&mut window)?;
         let notice = nwg::Notice::create(&window)?;
@@ -138,7 +175,7 @@ impl App {
         let mut warning = nwg::Label::default();
         nwg::Label::builder()
             .parent(&window)
-            .position((24, 277))
+            .position((24, 327))
             .size((640, 24))
             .text("Только для доверенной сети. Экран и ключ передаются без шифрования.")
             .build(&mut warning)?;
@@ -186,11 +223,13 @@ impl App {
         };
         let host = button(24, 218, 304, "Показать мой экран")?;
         let viewer = button(362, 218, 304, "Подключиться")?;
-        let stop = button(516, 321, 150, "Остановить")?;
+        let check_host = button(24, 268, 304, "Проверить Host")?;
+        let check_viewer = button(362, 268, 304, "Проверить подключение")?;
+        let stop = button(516, 371, 150, "Остановить")?;
         let mut status = nwg::Label::default();
         nwg::Label::builder()
             .parent(&window)
-            .position((24, 314))
+            .position((24, 364))
             .size((474, 66))
             .text("Подготовка ScreenBridge. Первый запуск может занять некоторое время.")
             .build(&mut status)?;
@@ -198,47 +237,88 @@ impl App {
             window,
             notice,
             adapter,
-            networks,
+            networks: RefCell::new(networks),
             address,
             host_key,
             viewer_key,
             host,
             viewer,
+            check_host,
+            check_viewer,
             stop,
             status,
             cancel: RefCell::new(None),
+            cancel_check: RefCell::new(None),
+            active: Cell::new(None),
             _labels: labels,
             _heading: heading,
         })
     }
 
-    fn start_session(&self, start: &Sender<Request>, host: bool) -> Result<()> {
+    fn refresh_networks(&self) -> Result<()> {
+        let networks = interfaces().context("Не удалось обновить список сетей")?;
+        if *self.networks.borrow() != networks {
+            let mut labels = vec!["Выберите домашнюю сеть".to_owned()];
+            labels.extend(networks.iter().map(|(name, _)| name.clone()));
+            self.networks.replace(networks);
+            self.adapter.set_collection(labels);
+            self.adapter.set_selection(Some(0));
+        }
+        Ok(())
+    }
+
+    fn parameters(&self, host: bool, checking: bool) -> Result<Session> {
         let current = interfaces()?;
-        let session = if host {
+        if host {
+            let networks = self.networks.borrow();
             let selected = self
                 .adapter
                 .selection()
                 .and_then(|i| i.checked_sub(1))
-                .and_then(|i| self.networks.get(i))
+                .and_then(|i| networks.get(i))
                 .context("Выберите сеть для показа экрана")?;
             ensure!(
                 current.contains(selected),
-                "Сеть изменилась. Откройте ScreenBridge заново"
+                "Сеть изменилась. Снова выберите сеть для показа."
             );
-            Session::host(selected.1)?
+            Session::host(selected.1)
+        } else if checking {
+            Session::viewer_check(&self.address.text(), &current)
         } else {
-            Session::viewer(&self.address.text(), &self.viewer_key.text(), &current)?
-        };
+            Session::viewer(&self.address.text(), &self.viewer_key.text(), &current)
+        }
+    }
+
+    fn start_check(&self, start: &Sender<Request>, host: bool) -> Result<()> {
+        let session = self.parameters(host, true)?;
+        let (cancel, stop) = mpsc::channel();
+        start
+            .send(Request::Check(session, stop))
+            .map_err(|_| anyhow::anyhow!("Откройте ScreenBridge заново"))?;
+        self.cancel_check.replace(Some(cancel));
+        self.sync_controls();
+        if host {
+            self.check_host.set_text("Проверка Host...");
+        } else {
+            self.check_viewer.set_text("Проверка подключения...");
+        }
+        Ok(())
+    }
+
+    fn start_session(&self, start: &Sender<Request>, host: bool) -> Result<()> {
+        let session = self.parameters(host, false)?;
+        let role = session.role;
         if host {
             self.viewer_key.set_text("");
         }
         let key = host.then(|| session.display_key());
         let (cancel, stop) = mpsc::channel();
         start
-            .send((session, stop))
+            .send(Request::Start(session, stop))
             .map_err(|_| anyhow::anyhow!("Откройте ScreenBridge заново"))?;
         self.cancel.replace(Some(cancel));
-        self.set_active(true);
+        self.active.set(Some(role));
+        self.sync_controls();
         if let Some(key) = key {
             self.host_key.set_text(&key);
         }
@@ -250,13 +330,19 @@ impl App {
         Ok(())
     }
 
-    fn set_active(&self, active: bool) {
-        self.host.set_enabled(!active);
-        self.viewer.set_enabled(!active);
-        self.stop.set_enabled(active);
-        self.adapter.set_enabled(!active);
-        self.address.set_enabled(!active);
-        self.viewer_key.set_enabled(!active);
+    fn sync_controls(&self) {
+        let active = self.active.get();
+        let checking = self.cancel_check.borrow().is_some();
+        let idle = active.is_none() && !checking;
+        self.host.set_enabled(idle);
+        self.viewer.set_enabled(idle);
+        self.check_host
+            .set_enabled(!checking && active != Some(Role::Viewer));
+        self.check_viewer.set_enabled(idle);
+        self.stop.set_enabled(self.cancel.borrow().is_some());
+        self.adapter.set_enabled(idle);
+        self.address.set_enabled(idle);
+        self.viewer_key.set_enabled(idle);
     }
 
     fn stop_session(&self) {
@@ -270,7 +356,7 @@ impl App {
     fn update(&self, update: Update) {
         match update {
             Update::Prepared => {
-                self.set_active(false);
+                self.sync_controls();
                 self.status.set_text("Откройте Host на компьютере с экраном, затем введите его адрес и ключ в Viewer.");
             }
             Update::Started(role) if self.cancel.borrow().is_some() => {
@@ -283,11 +369,19 @@ impl App {
             Update::Finished(result) => {
                 self.cancel.take();
                 self.host_key.set_text("");
-                self.set_active(false);
+                self.active.set(None);
+                self.sync_controls();
                 match result {
                     Ok(()) => self.status.set_text("Сеанс завершен."),
                     Err(error) => self.status.set_text(&error.to_string()),
                 }
+            }
+            Update::Checked(report) => {
+                self.cancel_check.take();
+                self.check_host.set_text("Проверить Host");
+                self.check_viewer.set_text("Проверить подключение");
+                self.sync_controls();
+                crate::check::show(&self.window, report, self.active.get() == Some(Role::Host));
             }
             Update::Failed(message) => {
                 self.status.set_text("Не удалось подготовить ScreenBridge.");

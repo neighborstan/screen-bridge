@@ -55,10 +55,8 @@ pub enum ConfigError {
     #[error("измените `access_token` в config: placeholder/default token недопустим")]
     PlaceholderAccessToken,
     /// `allow_subnet` не является IPv4 CIDR или значением "any".
-    #[error("неверное значение `security.allow_subnet` `{value}`: {source}")]
+    #[error("неверное значение `security.allow_subnet`: {source}")]
     InvalidSubnet {
-        /// Значение из config.
-        value: String,
         /// Ошибка разбора subnet.
         #[source]
         source: crate::net::SubnetParseError,

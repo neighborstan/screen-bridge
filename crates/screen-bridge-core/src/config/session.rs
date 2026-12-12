@@ -115,6 +115,21 @@ mod tests {
     }
 
     #[test]
+    fn session_should_reject_pasted_urls_and_escaped_nul_without_echoing_credentials() {
+        let viewer = b"[connection]\nhost = \"rtsp://viewer:example-secret-1234@localhost\"\0";
+        let host = b"[security]\naccess_token = \"example-secret-1234\\u0000\"\0";
+        let viewer_error =
+            read_session(&viewer[..], |s| validate_viewer(parse_viewer_toml(s)?)).unwrap_err();
+        let host_error =
+            read_session(&host[..], |s| validate_host(parse_host_toml(s)?)).unwrap_err();
+        assert!(viewer_error.to_string().contains("connection.host"));
+        assert!(host_error.to_string().contains("access_token"));
+        for error in [viewer_error, host_error] {
+            assert!(!format!("{error} {error:?}").contains("example-secret"));
+        }
+    }
+
+    #[test]
     fn config_limit_should_exclude_the_delimiter_and_reject_truncation() {
         let mut bytes = vec![b' '; MAX_SESSION_BYTES];
         bytes.push(0);

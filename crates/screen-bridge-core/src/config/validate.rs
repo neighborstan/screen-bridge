@@ -29,18 +29,15 @@ impl ConfigWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::AllowSubnetAny => {
-                "allow_subnet = \"any\" отключает subnet allowlist и должен давать warning"
+                "allow_subnet = \"any\" разрешает подключения с любого адреса. Укажите домашнюю подсеть"
             }
         }
     }
 }
 
 pub(crate) fn validate_access_token(access_token: &Secret) -> Result<(), ConfigError> {
+    validate_non_empty("access_token", access_token.as_str())?;
     let value = access_token.as_str().trim();
-
-    if value.is_empty() {
-        return invalid("access_token", "значение не должно быть пустым");
-    }
 
     if is_placeholder_access_token(value) {
         return Err(ConfigError::PlaceholderAccessToken);
@@ -56,12 +53,21 @@ pub(crate) fn validate_access_token(access_token: &Secret) -> Result<(), ConfigE
     Ok(())
 }
 
+pub(crate) fn validate_auth_user(field: &'static str, user: &str) -> Result<(), ConfigError> {
+    validate_non_empty(field, user)?;
+    if user.contains(':') {
+        return invalid(field, "укажите только имя пользователя Basic без двоеточия");
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_logging(config: &LoggingConfig) -> Result<(), ConfigError> {
     validate_non_empty(
         "logging.directory",
         config.directory.as_os_str().to_string_lossy(),
     )?;
     validate_non_empty("logging.file_prefix", &config.file_prefix)?;
+    validate_non_empty("logging.level", &config.level)?;
 
     if !logging::is_supported_level(&config.level) {
         return invalid(
@@ -79,6 +85,9 @@ pub(crate) fn validate_non_empty(
 ) -> Result<(), ConfigError> {
     if value.as_ref().trim().is_empty() {
         return invalid(field, "значение не должно быть пустым");
+    }
+    if value.as_ref().contains(char::is_control) {
+        return invalid(field, "удалите управляющие символы и переносы строк");
     }
 
     Ok(())
@@ -108,6 +117,15 @@ pub(crate) fn validate_stream_path(
 
     if !stream_path.starts_with('/') {
         return invalid(field, "значение должно начинаться с `/`");
+    }
+    if stream_path.starts_with("//")
+        || stream_path.contains("://")
+        || stream_path.contains(['?', '#'])
+    {
+        return invalid(
+            field,
+            "укажите только путь потока без адреса и параметров URL",
+        );
     }
 
     Ok(())
@@ -171,5 +189,19 @@ mod tests {
 
         // Then
         assert!(result.unwrap_err().to_string().contains("не короче 16"));
+    }
+
+    #[test]
+    fn credentials_allow_punctuation_but_reject_controls_even_before_trimming() {
+        let token = Secret::new("example-secret-1234:@/ \"\\ю");
+        validate_access_token(&token).unwrap();
+        validate_auth_user("auth_user", "view@er").unwrap();
+
+        for control in ['\0', '\n', '\r', '\t', '\u{1b}'] {
+            let secret = Secret::new(format!("example-secret-1234{control}"));
+            let error = validate_access_token(&secret).unwrap_err();
+            assert!(!format!("{error} {error:?}").contains("example-secret"));
+            assert!(validate_auth_user("auth_user", &format!("view{control}er")).is_err());
+        }
     }
 }

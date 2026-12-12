@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+default-run = "screen-bridge-portable"
+
+[[bin]]
+name = "screen-bridge-check"
+path = "src/installed.rs"
 
 [dependencies]
 anyhow.workspace = true
+screen-bridge-core.workspace = true
 getrandom = "0.4.4"
 if-addrs.workspace = true
 ipnet.workspace = true
@@ -17,6 +23,3 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 
 [build-dependencies]
 embed-resource = "3.0.12"
-
-[dev-dependencies]
-screen-bridge-core.workspace = true

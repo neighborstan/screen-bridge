@@ -19,9 +19,8 @@ pub(crate) enum SubnetDecision {
 
 impl SubnetGuard {
     pub(crate) fn new(config_value: &str) -> Result<Self> {
-        let subnet = net::parse_subnet(config_value).with_context(|| {
-            format!("не удалось разобрать security.allow_subnet `{config_value}`")
-        })?;
+        let subnet = net::parse_subnet(config_value)
+            .context("не удалось разобрать security.allow_subnet")?;
 
         Ok(Self {
             config_value: config_value.to_owned(),

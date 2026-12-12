@@ -11,15 +11,21 @@ fn main() -> Result<()> {
     screen_bridge_core::runtime::configure_bundled_gstreamer_environment();
 
     let cli = Cli::parse();
-    let (config, stop_mode) = if cli.config.as_os_str() == "-" {
+    if cli.diagnose {
+        let report = screen_bridge_viewer::diagnose(cli.config.as_deref());
+        println!("{report}");
+        if report.has_errors() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let path = cli.config.context("укажите --config <PATH>")?;
+    let (config, stop_mode) = if path.as_os_str() == "-" {
         load_viewer_session().context("не удалось загрузить настройки Viewer из stdin")?
     } else {
-        let config = load_viewer(&cli.config).with_context(|| {
-            format!(
-                "не удалось загрузить viewer config `{}`",
-                cli.config.display()
-            )
-        })?;
+        let config = load_viewer(&path)
+            .with_context(|| format!("не удалось загрузить viewer config `{}`", path.display()))?;
         (config, StopMode::CtrlC)
     };
 

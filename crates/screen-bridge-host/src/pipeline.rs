@@ -4,6 +4,7 @@
 //! без запуска реального GStreamer pipeline.
 
 use anyhow::{bail, Result};
+use gstreamer::prelude::PluginFeatureExtManual;
 use screen_bridge_core::config::{CaptureConfig, VideoConfig};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -37,7 +38,8 @@ pub(crate) struct GstElementAvailability;
 
 impl ElementAvailability for GstElementAvailability {
     fn is_available(&self, element: &str) -> bool {
-        gstreamer::ElementFactory::find(element).is_some()
+        // Запись в реестре GStreamer может сохраниться после замены DLL.
+        gstreamer::ElementFactory::find(element).is_some_and(|factory| factory.load().is_ok())
     }
 }
 
@@ -89,13 +91,6 @@ fn select_encoder(video: &VideoConfig, availability: &impl ElementAvailability) 
         }
         other => bail!("неподдержанный video.encoder `{other}`"),
     }
-}
-
-pub(crate) fn select_encoder_element_name(
-    video: &VideoConfig,
-    availability: &impl ElementAvailability,
-) -> Result<&'static str> {
-    Ok(select_encoder(video, availability)?.element_name())
 }
 
 fn build_d3d11_encoder_launch_string(

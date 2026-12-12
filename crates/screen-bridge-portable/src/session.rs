@@ -81,7 +81,7 @@ impl Session {
         })
     }
 
-    pub(crate) fn viewer(host: &str, key: &str, networks: &[(String, Ipv4Net)]) -> Result<Self> {
+    fn viewer_address(host: &str, networks: &[(String, Ipv4Net)]) -> Result<(Ipv4Addr, Ipv4Net)> {
         let address: Ipv4Addr = host
             .trim()
             .parse()
@@ -96,6 +96,22 @@ impl Session {
         {
             bail!("Укажите адрес компьютера, а не адрес сети или рассылки");
         }
+        Ok((address, network))
+    }
+
+    // Проверке нужен только адрес. Не читаем ключ Viewer и не передаем его
+    // диагностике. Создаем отдельные валидные настройки без доступа к сеансу.
+    pub(crate) fn viewer_check(host: &str, networks: &[(String, Ipv4Net)]) -> Result<Self> {
+        let (address, network) = Self::viewer_address(host, networks)?;
+        Ok(Self {
+            role: Role::Viewer,
+            address,
+            ..Self::host(network)?
+        })
+    }
+
+    pub(crate) fn viewer(host: &str, key: &str, networks: &[(String, Ipv4Net)]) -> Result<Self> {
+        let (address, network) = Self::viewer_address(host, networks)?;
         let key = key.trim().replace([' ', '-'], "").to_ascii_uppercase();
         ensure!(
             key.len() == KEY_LEN && key.bytes().all(|b| ALPHABET.contains(&b)),
@@ -172,12 +188,16 @@ mod tests {
             assert!(Session::host(net.parse().unwrap()).is_err());
         }
         let networks = [("LAN".into(), "10.0.0.42/24".parse().unwrap())];
+        let check = Session::viewer_check("10.0.0.10", &networks).unwrap();
+        assert!(check.role == Role::Viewer);
+        assert_eq!(check.address, Ipv4Addr::new(10, 0, 0, 10));
         for bad in [
             "10.0.1.1",
             "10.0.0.255",
             "10.0.0.0",
             "rtsp://user:pass@10.0.0.1",
         ] {
+            assert!(Session::viewer_check(bad, &networks).is_err());
             assert!(Session::viewer(bad, "ABCDEFGHJKLMNPQR", &networks).is_err());
         }
         assert!(Session::viewer("10.0.0.1", "A\"AAAAAAAABBBBBB", &networks).is_err());

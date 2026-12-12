@@ -29,7 +29,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            address: "0.0.0.0".to_owned(),
+            address: "127.0.0.1".to_owned(),
             port: 8554,
             path: "/screen".to_owned(),
             monitor_index: -1,
@@ -86,7 +86,7 @@ fn main() -> Result<()> {
     println!("Bind: {}:{}", options.address, options.port);
     println!("Path: {}", options.path);
     println!(
-        "URL for VLC: rtsp://<host-ip>:{}{}",
+        "URL for VLC: rtsp://127.0.0.1:{}{}",
         options.port, options.path
     );
     println!("Transport: TCP only");
@@ -149,6 +149,10 @@ where
 }
 
 fn validate_options(options: &Options) -> Result<()> {
+    if options.address != "127.0.0.1" {
+        bail!("This unauthenticated smoke test only accepts 127.0.0.1. Use Host for LAN.");
+    }
+
     if !options.path.starts_with('/') {
         bail!("--path must start with /");
     }
@@ -196,7 +200,7 @@ fn print_help() {
     println!("RTSP smoke server for ScreenBridge");
     println!();
     println!("Options:");
-    println!("  --address <ip>              Bind address, default 0.0.0.0");
+    println!("  --address <ip>              Loopback only, 127.0.0.1");
     println!("  --port <port>               RTSP port, default 8554");
     println!("  --path <path>               RTSP path, default /screen");
     println!("  --monitor-index <index>     Monitor index, default -1");
@@ -212,6 +216,14 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unauthenticated_test_is_loopback_only() {
+        assert_eq!(parse_options([]).unwrap().address, "127.0.0.1");
+        for address in ["0.0.0.0", "192.168.1.10", "::", "localhost"] {
+            assert!(parse_options(["--address".into(), address.into()]).is_err());
+        }
+    }
 
     #[test]
     fn launch_string_should_contain_rtsp_payload_name() {

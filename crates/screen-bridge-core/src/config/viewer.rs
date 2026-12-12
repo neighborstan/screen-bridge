@@ -1,10 +1,13 @@
 //! Viewer config schema и validation.
 
+use std::fmt;
+use std::net::Ipv4Addr;
+
 use serde::Deserialize;
 
 use crate::config::validate::{
-    invalid, validate_access_token, validate_logging, validate_non_empty, validate_one_of,
-    validate_port, validate_positive_u32, validate_stream_path,
+    invalid, validate_access_token, validate_auth_user, validate_logging, validate_non_empty,
+    validate_one_of, validate_port, validate_positive_u32, validate_stream_path,
 };
 use crate::config::{ConfigError, LoggingConfig};
 use crate::secret::Secret;
@@ -34,7 +37,7 @@ impl Default for ViewerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 /// Настройки подключения viewer к host.
 pub struct ConnectionConfig {
@@ -48,6 +51,15 @@ pub struct ConnectionConfig {
     pub auth_user: String,
     /// Token для RTSP Basic auth.
     pub access_token: Secret,
+}
+
+impl fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Вместо имени ПК в TOML по ошибке вставляют полный VLC URL.
+        f.debug_struct("ConnectionConfig")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ConnectionConfig {
@@ -86,10 +98,10 @@ impl Default for PlaybackConfig {
 
 /// Проверяет viewer config по правилам MVP.
 pub fn validate_viewer(config: ViewerConfig) -> Result<ViewerConfig, ConfigError> {
-    validate_non_empty("connection.host", &config.connection.host)?;
+    validate_host_name(&config.connection.host)?;
     validate_port("connection.port", config.connection.port)?;
     validate_stream_path("connection.stream_path", &config.connection.stream_path)?;
-    validate_non_empty("connection.auth_user", &config.connection.auth_user)?;
+    validate_auth_user("connection.auth_user", &config.connection.auth_user)?;
     validate_access_token(&config.connection.access_token)?;
 
     validate_one_of(
@@ -109,6 +121,35 @@ pub fn validate_viewer(config: ViewerConfig) -> Result<ViewerConfig, ConfigError
     validate_logging(&config.logging)?;
 
     Ok(config)
+}
+
+fn validate_host_name(host: &str) -> Result<(), ConfigError> {
+    validate_non_empty("connection.host", host)?;
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+
+    // Имя передается в DNS и в адрес RTSP. Разрешаем также локальные имена
+    // Windows с подчеркиванием и полные доменные имена с точкой на конце.
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.len() > 253
+        || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        })
+    {
+        return invalid(
+            "connection.host",
+            "укажите IPv4 или имя компьютера без порта, пути и данных для входа",
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -177,6 +218,36 @@ mod tests {
 
         // Then
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn host_name_should_accept_local_names_and_reject_urls_and_partial_addresses() {
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "HOME_PC",
+            "ПК-1.local.",
+            "pc-lan.local",
+        ] {
+            assert!(validate_host_name(host).is_ok());
+        }
+        for host in [
+            "rtsp://viewer:example-secret-1234@127.0.0.1/screen",
+            "viewer%3Aexample-secret-1234%40127.0.0.1",
+            "host:8554",
+            "host/screen",
+            "127.0.0.999",
+            "127.1",
+            "home..lan",
+            "host\0",
+        ] {
+            let mut config = valid_viewer_config();
+            config.connection.host = host.into();
+            assert!(!format!("{config:?}").contains("example-secret"));
+            let error = validate_viewer(config).unwrap_err();
+            assert!(error.to_string().contains("connection.host"));
+            assert!(!format!("{error} {error:?}").contains("example-secret"));
+        }
     }
 
     #[test]

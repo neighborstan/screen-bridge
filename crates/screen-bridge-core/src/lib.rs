@@ -7,6 +7,11 @@
 /// Чтение и проверка TOML-конфигов.
 pub mod config;
 
+/// Проверка подключения без запуска показа экрана.
+pub mod diagnostics;
+
+mod windows_network;
+
 /// Настройка логов для stdout и файлов.
 pub mod logging;
 

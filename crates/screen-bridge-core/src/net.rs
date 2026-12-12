@@ -1,11 +1,11 @@
 //! Помощники для LAN IPv4 и subnet allowlist.
 
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use if_addrs::{get_if_addrs, IfAddr};
+use if_addrs::{get_if_addrs, IfAddr, IfOperStatus};
 use ipnet::Ipv4Net;
 use thiserror::Error;
 
@@ -129,7 +129,8 @@ pub fn local_ipv4() -> Result<Vec<Ipv4Addr>, LocalIpError> {
     let mut addresses = Vec::new();
 
     for interface in get_if_addrs()? {
-        if interface.is_loopback() {
+        if interface.oper_status != IfOperStatus::Up || interface.is_p2p || interface.is_loopback()
+        {
             continue;
         }
 
@@ -154,14 +155,28 @@ pub fn check_tcp_connect(
     port: u16,
     timeout: Duration,
 ) -> Result<(), TcpPreflightError> {
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|source| TcpPreflightError::Resolve {
+    check_tcp_route(host, port, timeout).map(|_| ())
+}
+
+pub(crate) struct TcpRoute {
+    pub local: Option<IpAddr>,
+    pub peer: SocketAddr,
+}
+
+// Берем адрес адаптера из того же соединения. Повторный DNS или выбор
+// маршрута только по префиксу могут дать другой результат при включенном VPN.
+pub(crate) fn check_tcp_route(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpRoute, TcpPreflightError> {
+    let started = Instant::now();
+    let addresses =
+        resolve_target(host, port, timeout).map_err(|source| TcpPreflightError::Resolve {
             host: host.to_owned(),
             port,
             source,
-        })?
-        .collect::<Vec<_>>();
+        })?;
 
     if addresses.is_empty() {
         return Err(TcpPreflightError::NoAddresses {
@@ -173,8 +188,18 @@ pub fn check_tcp_connect(
     let mut attempts = Vec::new();
     let mut error_kinds = Vec::new();
     for address in addresses {
-        match TcpStream::connect_timeout(&address, timeout) {
-            Ok(_) => return Ok(()),
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            error_kinds.push(ErrorKind::TimedOut);
+            break;
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => {
+                return Ok(TcpRoute {
+                    local: stream.local_addr().ok().map(|addr| addr.ip()),
+                    peer: address,
+                })
+            }
             Err(error) => {
                 error_kinds.push(error.kind());
                 attempts.push(format!("{address}: {error}"));
@@ -189,6 +214,26 @@ pub fn check_tcp_connect(
         kind: classify_tcp_connect_failure(&error_kinds),
         attempts: attempts.join("; "),
     })
+}
+
+// Системный DNS может ждать дольше всего бюджета подключения. Для IP из
+// portable мы в него не обращаемся. Запоздалый ответ не начинает подключение.
+fn resolve_target(host: &str, port: u16, timeout: Duration) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let name = host.to_owned();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(
+            (name.as_str(), port)
+                .to_socket_addrs()
+                .map(Iterator::collect),
+        );
+    })?;
+    receive
+        .recv_timeout(timeout)
+        .map_err(|_| std::io::Error::from(ErrorKind::TimedOut))?
 }
 
 fn classify_tcp_connect_failure(kinds: &[ErrorKind]) -> TcpPreflightConnectKind {

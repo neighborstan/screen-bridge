@@ -1,8 +1,9 @@
 @echo off
 setlocal
+set "PATH=%~dp0;%SystemRoot%\System32;%SystemRoot%"
 
 echo ScreenBridge Host
-echo Config: %APPDATA%\ScreenBridge\host.toml
+echo Config: "%APPDATA%\ScreenBridge\host.toml"
 echo.
 
 "%~dp0screen-bridge-host.exe" --config "%APPDATA%\ScreenBridge\host.toml"

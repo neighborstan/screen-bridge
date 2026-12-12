@@ -69,7 +69,7 @@ function Wait-PortableHost {
 function Invoke-PortableSmokeProcess {
     param(
         [string]$Path,
-        [ValidateSet("Check", "Host", "Viewer")]
+        [ValidateSet("Check", "Host", "Viewer", "Diagnose")]
         [string]$Role,
         [string]$Config,
         [int]$Port
@@ -98,7 +98,7 @@ function Invoke-PortableSmokeProcess {
     } else {
         # При прямом запуске роли ее scanner также должен найти библиотеки из bin.
         $start.Environment["PATH"] = [IO.Path]::GetDirectoryName($Path) + ";" + $start.Environment["PATH"]
-        $start.Arguments = "--config -"
+        $start.Arguments = if ($Role -eq "Diagnose") { "--diagnose --config -" } else { "--config -" }
     }
 
     $child = [Diagnostics.Process]::Start($start)
@@ -116,13 +116,19 @@ function Invoke-PortableSmokeProcess {
         if ($Role -ne "Viewer") {
             $child.StandardInput.Close()
         }
-        $timeout = if ($Role -eq "Check") { 90000 } else { 10000 }
+        $timeout = if ($Role -eq "Check") { 90000 } elseif ($Role -eq "Diagnose") { 30000 } else { 10000 }
         if (-not $child.WaitForExit($timeout) -or -not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) {
             throw "$Role did not stop in time."
         }
         $text = $prefix + $stdout.Result + $stderr.Result
         if ($text.Contains($token) -or $text.Contains($basic)) {
             throw "$Role exposed a test credential in its output."
+        }
+        if ($Role -eq "Diagnose") {
+            if ($stdout.Result -notmatch "(?s)--- ScreenBridge ---\r?\n(.+?)\r?\n--- End ScreenBridge ---") {
+                throw "Missing or incomplete diagnostic report. Exit code $($child.ExitCode)."
+            }
+            return [pscustomobject]@{ Report = $Matches[1]; ExitCode = $child.ExitCode }
         }
         if ($Role -eq "Viewer") {
             if ($child.ExitCode -eq 0 -or -not $text.Contains("127.0.0.1:$Port") -or -not $text.Contains("TCP")) {
@@ -146,6 +152,59 @@ function Invoke-PortableSmokeProcess {
             $child.Dispose()
         }
     }
+}
+
+function Test-PortableDiagnostics {
+    param([Net.Sockets.Socket]$Listener, [string]$HostConfig, [string]$ViewerConfig)
+
+    $hostPath = "$runtime\bin\screen-bridge-host.exe"
+    $viewerPath = "$runtime\bin\screen-bridge-viewer.exe"
+    foreach ($path in $hostPath, $viewerPath) {
+        $bad = Invoke-PortableSmokeProcess $path "Diagnose" "access_token = `"$token"
+        if ($bad.ExitCode -ne 1 -or $bad.Report -notmatch "^\[CONFIG_TOML\] [^\r\n]+$") {
+            throw "Malformed TOML must stop diagnostics before probing default settings."
+        }
+    }
+
+    # Указываем вместо каталога логов существующий файл. Проверка не должна его открывать.
+    $noLogs = "`n[logging]`ndirectory = `"ScreenBridge.exe`""
+    $endpoint = "127.0.0.1:$($Listener.LocalEndPoint.Port)"
+    $Listener.Listen(1)
+    $result = Invoke-PortableSmokeProcess $hostPath "Diagnose" ($HostConfig + $noLogs)
+    if (-not $result.Report.Contains("[HOST_LOCAL]") -or -not $result.Report.Contains($endpoint) -or
+        -not $result.Report.Contains("[HOST_VIDEO_OK]") -or $result.Report.Contains("[FIREWALL_")) {
+        throw "Unexpected loopback Host report. $($result.Report)"
+    }
+    if ($result.Report.Contains("[PORT_UNKNOWN]") -and $result.ExitCode -eq 0) {
+        Write-Warning "Windows did not report port ownership. Skipping the PORT_BUSY assertion."
+    } elseif (-not $result.Report.Contains("[PORT_BUSY]") -or $result.ExitCode -ne 1) {
+        throw "Host did not detect the other listener. $($result.Report)"
+    }
+
+    $url = $ViewerConfig.Replace("127.0.0.1", "rtsp://viewer:$token@127.0.0.1/screen")
+    $bad = Invoke-PortableSmokeProcess $viewerPath "Diagnose" $url
+    if ($bad.ExitCode -ne 1 -or $bad.Report -notmatch "^\[CONFIG_FIELD\] .*connection\.host" -or
+        $Listener.Poll(0, [Net.Sockets.SelectMode]::SelectRead)) {
+        throw "Viewer must reject credentials in the host field before connecting."
+    }
+
+    $result = Invoke-PortableSmokeProcess $viewerPath "Diagnose" ($ViewerConfig + $noLogs)
+    if ($result.ExitCode -ne 0 -or -not $result.Report.Contains("[VIEWER_LOCAL]") -or
+        -not $result.Report.Contains("[TCP_OK]") -or -not $result.Report.Contains($endpoint) -or
+        -not $result.Report.Contains("[VIEWER_VIDEO_OK]") -or
+        -not $Listener.Poll(1000000, [Net.Sockets.SelectMode]::SelectRead)) {
+        throw "Viewer did not probe the test listener. $($result.Report)"
+    }
+    $client = $Listener.Accept()
+    try {
+        $client.ReceiveTimeout = 1000
+        if ($client.Receive([byte[]]::new(1)) -ne 0 -or $Listener.Poll(0, [Net.Sockets.SelectMode]::SelectRead)) {
+            throw "Expected a single TCP-only check with no application data."
+        }
+    } finally {
+        $client.Dispose()
+    }
+    Write-Host "[PASS] Host and Viewer diagnostics without writable logs, streaming or credentials on the wire."
 }
 
 if (-not $IsWindows) {
@@ -209,6 +268,7 @@ port = $port
 access_token = "$token"
 "@
         Invoke-PortableSmokeProcess "$runtime\bin\screen-bridge-viewer.exe" "Viewer" $viewerConfig $port
+        Test-PortableDiagnostics $blocked $hostConfig $viewerConfig
     } finally {
         $blocked.Dispose()
     }

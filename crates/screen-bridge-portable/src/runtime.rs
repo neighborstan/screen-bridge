@@ -71,6 +71,15 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn diagnose(&self, session: Session, stop: Receiver<()>) -> Result<String> {
+        crate::check::run(
+            self.command(session.role)?,
+            std::path::Path::new("-"),
+            Some(&session.config()),
+            || !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        )
+    }
+
     pub(crate) fn run(
         &self,
         session: Session,
@@ -153,8 +162,16 @@ fn supervise(child: &mut Child, config: &str, stop: Receiver<()>) -> Result<bool
 fn explanation(line: &str) -> Option<&'static str> {
     if line.contains("RTSP authentication") {
         Some("Host отклонил ключ. Введите ключ текущего сеанса.")
+    } else if line.contains("[TCP_REFUSED]") {
+        Some("Получен отказ. Запустите Host и сверьте адрес. Кнопка проверки работает без ключа.")
+    } else if line.contains("[TCP_TIMEOUT]") {
+        Some("Нет ответа. Сверьте адрес и сеть обоих ПК. На ПК с экраном нажмите Проверить Host.")
+    } else if line.contains("[TCP_UNREACHABLE]") {
+        Some("Нет маршрута до Host. Проверьте Wi-Fi, Ethernet и выбранный адаптер.")
     } else if line.contains("не удалось подключиться к RTSP host по TCP") {
-        Some("Нет связи с Host. Проверьте адрес, запуск Host и разрешение сети на его ПК.")
+        Some("Нет связи с Host. Нажмите Проверить подключение в разделе Viewer.")
+    } else if line.contains("не удалось настроить logging") {
+        Some("Не удалось открыть журнал ScreenBridge. Проверьте доступ к папке logs.")
     } else if line.contains("не удалось запустить RTSP server") {
         Some("Не удалось открыть порт 8554. Проверьте сеть и закройте другие копии Host.")
     } else if line.contains("GStreamer playback") {

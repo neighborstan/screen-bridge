@@ -23,6 +23,7 @@ gstreamer-rtsp-server = "0.25"
 if-addrs = "0.15.0"
 ipnet = "2.12.0"
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1"
 screen-bridge-core = { path = "crates/screen-bridge-core" }
 thiserror = "2.0.18"
 toml = "1.1.2"

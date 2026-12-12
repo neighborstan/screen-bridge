@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod bundle;
+mod check;
 mod runtime;
 mod session;
 mod window;
