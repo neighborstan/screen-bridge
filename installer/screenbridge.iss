@@ -53,6 +53,11 @@ Source: "{#ProjectRoot}\installer\launch-viewer.cmd"; DestDir: "{app}\bin"; Flag
 Source: "{#ProjectRoot}\target\x86_64-pc-windows-msvc\release\screen-bridge-check.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\installer\assets\screenbridge.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "{#ProjectRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ProjectRoot}\installer\assets\screenbridge.svg"; DestDir: "{app}\installer\assets"; Flags: ignoreversion
+Source: "{#ProjectRoot}\assets\readme\host-panel.png"; DestDir: "{app}\assets\readme"; Flags: ignoreversion
+Source: "{#ProjectRoot}\assets\readme\host-window.png"; DestDir: "{app}\assets\readme"; Flags: ignoreversion
+Source: "{#ProjectRoot}\assets\readme\viewer-panel.png"; DestDir: "{app}\assets\readme"; Flags: ignoreversion
+Source: "{#ProjectRoot}\assets\readme\viewer-window.png"; DestDir: "{app}\assets\readme"; Flags: ignoreversion
 Source: "{#ProjectRoot}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\config\host.example.toml"; DestDir: "{app}\config"; Flags: ignoreversion
