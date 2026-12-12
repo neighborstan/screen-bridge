@@ -1,8 +1,9 @@
 @echo off
 setlocal
+set "PATH=%~dp0;%SystemRoot%\System32;%SystemRoot%"
 
 echo ScreenBridge Viewer
-echo Config: %APPDATA%\ScreenBridge\viewer.toml
+echo Config: "%APPDATA%\ScreenBridge\viewer.toml"
 echo.
 
 "%~dp0screen-bridge-viewer.exe" --config "%APPDATA%\ScreenBridge\viewer.toml"

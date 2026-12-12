@@ -32,8 +32,8 @@ impl Cli {
             .config
             .as_ref()
             .is_some_and(|path| path.as_os_str() == "-");
-        if stdin && (self.diagnose || self.print_vlc_url) {
-            bail!("--config - нельзя использовать с --diagnose или --print-vlc-url. Укажите путь к файлу");
+        if stdin && self.print_vlc_url {
+            bail!("--config - нельзя использовать с --print-vlc-url. Укажите путь к файлу");
         }
         Ok(stdin)
     }
@@ -89,15 +89,15 @@ mod tests {
     }
 
     #[test]
-    fn stdin_should_only_be_available_for_streaming() {
+    fn stdin_should_allow_diagnosis_but_not_token_export() {
         let args = ["screen-bridge-host", "--config", "-"];
         assert!(Cli::try_parse_from(args)
             .unwrap()
             .use_stdin_config()
             .unwrap());
-        for flag in ["--diagnose", "--print-vlc-url"] {
-            let cli = Cli::try_parse_from(args.into_iter().chain([flag])).unwrap();
-            assert!(cli.use_stdin_config().is_err());
-        }
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--diagnose"])).unwrap();
+        assert!(cli.use_stdin_config().unwrap());
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--print-vlc-url"])).unwrap();
+        assert!(cli.use_stdin_config().is_err());
     }
 }

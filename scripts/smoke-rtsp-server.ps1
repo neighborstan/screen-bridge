@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$Address = "0.0.0.0",
+    [ValidateSet("127.0.0.1")]
+    [string]$Address = "127.0.0.1",
 
     [ValidateRange(1, 65535)]
     [int]$Port = 8554,
@@ -140,7 +141,6 @@ if ($NoCursor.IsPresent) {
 Write-Host "Starting RTSP smoke server."
 Write-Host "GStreamer root: $gstreamerRoot"
 Write-Host "Local URL: rtsp://127.0.0.1:$Port$Path"
-Write-Host "LAN URL: rtsp://<host-ip>:$Port$Path"
 Write-Host "Use TCP transport in VLC."
 
 Set-Location -LiteralPath $projectRoot

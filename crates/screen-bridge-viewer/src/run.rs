@@ -8,7 +8,8 @@ use anyhow::{bail, Context, Result};
 use gstreamer::prelude::*;
 use gstreamer::{self as gst, MessageView};
 use screen_bridge_core::config::{StopMode, ViewerConfig};
-use screen_bridge_core::net::{self, TcpPreflightConnectKind, TcpPreflightError};
+use screen_bridge_core::diagnostics::tcp_failure;
+use screen_bridge_core::net;
 
 use crate::pipeline::{self, VideoSink, ViewerLaunch};
 
@@ -38,18 +39,21 @@ pub fn run_with_stop_mode(config: ViewerConfig, mode: StopMode) -> Result<()> {
     };
 
     let primary = pipeline::build_launch(&config, VideoSink::D3d11);
-    match run_launch(&primary, &config, &stop_receiver) {
-        Ok(()) => Ok(()),
+    let result = match run_launch(&primary, &config, &stop_receiver) {
         Err(error) if error.can_retry_with_fallback() => {
             tracing::warn!(
                 error = error.to_string(),
                 "Primary viewer sink failed; retrying with autovideosink"
             );
             let fallback = pipeline::build_launch(&config, VideoSink::Auto);
-            run_launch(&fallback, &config, &stop_receiver).map_err(Into::into)
+            run_launch(&fallback, &config, &stop_receiver)
         }
-        Err(error) => Err(error.into()),
-    }
+        result => result,
+    };
+    result.inspect_err(|error| {
+        tracing::error!(sink = ?error.sink, error = %error, "Просмотр прерван");
+    })?;
+    Ok(())
 }
 
 fn check_rtsp_tcp_preflight(config: &ViewerConfig) -> Result<()> {
@@ -66,48 +70,10 @@ fn check_rtsp_tcp_preflight(config: &ViewerConfig) -> Result<()> {
             Ok(())
         }
         Err(error) => {
-            let message = tcp_preflight_failure_message(config, &error);
-            tracing::warn!(host, port, error = error.to_string(), message);
-            bail!("{message}");
+            let failure = tcp_failure(host, port, &error);
+            tracing::warn!(host, port, error = %failure, "Не удалось подключиться по TCP");
+            bail!("не удалось подключиться к RTSP host по TCP. {failure}");
         }
-    }
-}
-
-fn tcp_preflight_failure_message(config: &ViewerConfig, error: &TcpPreflightError) -> String {
-    let host = &config.connection.host;
-    let port = config.connection.port;
-    let stage = tcp_preflight_failure_stage(error);
-
-    format!(
-        "не удалось подключиться к RTSP host по TCP до запуска GStreamer: {host}:{port}. \
-         Стадия: {stage}. Причина: {error}. Если host запущен и IP/port указаны верно, проверьте Windows Firewall \
-         на host-компьютере: разрешите inbound TCP port {port} для ScreenBridge Host. \
-         На viewer-компьютере проверка: Test-NetConnection -ComputerName {host} -Port {port}. \
-         В установленной версии используйте shortcut \"ScreenBridge Allow Host Firewall\" на host-компьютере."
-    )
-}
-
-fn tcp_preflight_failure_stage(error: &TcpPreflightError) -> &'static str {
-    match error {
-        TcpPreflightError::Resolve { .. } | TcpPreflightError::NoAddresses { .. } => {
-            "host/IP не удалось разрешить"
-        }
-        TcpPreflightError::Connect {
-            kind: TcpPreflightConnectKind::Refused,
-            ..
-        } => "TCP port закрыт или host process не слушает этот адрес",
-        TcpPreflightError::Connect {
-            kind: TcpPreflightConnectKind::Timeout,
-            ..
-        } => "TCP timeout, часто это inbound firewall block на host",
-        TcpPreflightError::Connect {
-            kind: TcpPreflightConnectKind::Unreachable,
-            ..
-        } => "host/IP недоступен по сети или маршруту",
-        TcpPreflightError::Connect {
-            kind: TcpPreflightConnectKind::Other,
-            ..
-        } => "TCP connect failed до RTSP auth и playback",
     }
 }
 
@@ -125,23 +91,24 @@ fn run_launch(
         "Starting ScreenBridge viewer pipeline"
     );
 
-    let element = gst::parse::launch(launch.raw()).map_err(|error| {
-        PlaybackFailure::for_sink(
-            launch.sink(),
-            sanitize_secret(error.to_string(), config),
-            PlaybackFailureKind::Playback,
-        )
-    })?;
+    let element = gst::parse::launch(launch.raw())
+        .map_err(|error| PlaybackFailure::from_message(launch.sink(), &error.to_string()))?;
+    let pipeline = element
+        .dynamic_cast::<gst::Pipeline>()
+        .map_err(|_| PlaybackFailure::playback(launch.sink()))?;
+    let source = pipeline
+        .by_name("source")
+        .ok_or_else(|| PlaybackFailure::playback(launch.sink()))?;
+    let connection = &config.connection;
+    let location = format!(
+        "rtsp://{}:{}{}",
+        connection.host, connection.port, connection.stream_path
+    );
+    source.set_property("location", location);
+    source.set_property("user-id", &connection.auth_user);
+    source.set_property("user-pw", connection.access_token.as_str());
 
-    let pipeline = element.dynamic_cast::<gst::Pipeline>().map_err(|_| {
-        PlaybackFailure::for_sink(
-            launch.sink(),
-            "GStreamer launch string не вернул Pipeline".to_owned(),
-            PlaybackFailureKind::Playback,
-        )
-    })?;
-
-    let result = play_pipeline(&pipeline, launch.sink(), config, stop_receiver);
+    let result = play_pipeline(&pipeline, launch.sink(), stop_receiver);
     stop_pipeline(&pipeline);
     result
 }
@@ -153,24 +120,20 @@ fn stop_requested(stop_receiver: &mpsc::Receiver<()>) -> bool {
 fn play_pipeline(
     pipeline: &gst::Pipeline,
     sink: VideoSink,
-    config: &ViewerConfig,
     stop_receiver: &mpsc::Receiver<()>,
 ) -> Result<(), PlaybackFailure> {
-    let bus = pipeline.bus().ok_or_else(|| {
-        PlaybackFailure::for_sink(
-            sink,
-            "GStreamer Pipeline не предоставил bus".to_owned(),
-            PlaybackFailureKind::Playback,
-        )
-    })?;
-
-    pipeline.set_state(gst::State::Playing).map_err(|error| {
-        PlaybackFailure::for_sink(
-            sink,
-            sanitize_secret(error.to_string(), config),
-            PlaybackFailureKind::Playback,
-        )
-    })?;
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| PlaybackFailure::playback(sink))?;
+    if pipeline.set_state(gst::State::Playing).is_err() {
+        // При синхронном отказе причина уже может быть в очереди GStreamer.
+        if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error]) {
+            if let MessageView::Error(error) = message.view() {
+                return playback_failure_from_bus_error(error, sink).into_result();
+            }
+        }
+        return Err(PlaybackFailure::playback(sink));
+    }
 
     println!("ScreenBridge viewer is running.");
 
@@ -190,7 +153,7 @@ fn play_pipeline(
                     return Ok(());
                 }
                 MessageView::Error(error) => {
-                    return playback_failure_from_bus_error(error, sink, config).into_result();
+                    return playback_failure_from_bus_error(error, sink).into_result();
                 }
                 _ => {}
             }
@@ -203,7 +166,6 @@ fn play_pipeline(
 fn playback_failure_from_bus_error(
     error: &gstreamer::message::Error,
     sink: VideoSink,
-    config: &ViewerConfig,
 ) -> PlaybackFailure {
     let source = error
         .src()
@@ -217,10 +179,7 @@ fn playback_failure_from_bus_error(
         "GStreamer error from {source}: {error}{debug}",
         error = error.error()
     );
-    let sanitized = sanitize_secret(message, config);
-    let kind = classify_failure(&sanitized);
-
-    PlaybackFailure::for_sink(sink, sanitized, kind)
+    PlaybackFailure::from_message(sink, &message)
 }
 
 fn stop_pipeline(pipeline: &gst::Pipeline) {
@@ -232,15 +191,12 @@ fn stop_pipeline(pipeline: &gst::Pipeline) {
     }
 }
 
-fn sanitize_secret(message: String, config: &ViewerConfig) -> String {
-    message.replace(
-        config.connection.access_token.as_str(),
-        &config.connection.access_token.masked(),
-    )
-}
-
 fn classify_failure(message: &str) -> PlaybackFailureKind {
     let lower = message.to_ascii_lowercase();
+
+    if lower.contains("output window was closed") {
+        return PlaybackFailureKind::Closed;
+    }
 
     if lower.contains("unauthorized")
         || lower.contains("not authorized")
@@ -260,6 +216,10 @@ fn classify_failure(message: &str) -> PlaybackFailureKind {
         return PlaybackFailureKind::Network;
     }
 
+    if lower.contains("d3d11") || lower.contains("direct3d") || lower.contains("videosink") {
+        return PlaybackFailureKind::Sink;
+    }
+
     PlaybackFailureKind::Playback
 }
 
@@ -268,56 +228,63 @@ enum PlaybackFailureKind {
     Auth,
     Network,
     Playback,
+    Sink,
+    Closed,
 }
 
 #[derive(Debug)]
 struct PlaybackFailure {
     sink: VideoSink,
-    message: String,
     kind: PlaybackFailureKind,
 }
 
 impl PlaybackFailure {
-    fn for_sink(sink: VideoSink, message: String, kind: PlaybackFailureKind) -> Self {
+    fn playback(sink: VideoSink) -> Self {
         Self {
             sink,
-            message,
-            kind,
+            kind: PlaybackFailureKind::Playback,
+        }
+    }
+
+    // Сообщение GStreamer может включать URL, заголовок Basic или экранированный
+    // пароль. За границы классификации передаем только тип сбоя.
+    fn from_message(sink: VideoSink, message: &str) -> Self {
+        Self {
+            sink,
+            kind: classify_failure(message),
         }
     }
 
     fn into_result(self) -> Result<(), Self> {
         // D3D11 сообщает о закрытии окна пользователем через ошибку шины.
-        // Штатный выход не должен открывать второе окно через резервный sink.
-        if self
-            .message
-            .to_ascii_lowercase()
-            .contains("output window was closed")
-        {
+        if self.kind == PlaybackFailureKind::Closed {
             return Ok(());
         }
         Err(self)
     }
 
     fn can_retry_with_fallback(&self) -> bool {
-        if self.sink != VideoSink::D3d11 || self.kind != PlaybackFailureKind::Playback {
-            return false;
-        }
-
-        let lower = self.message.to_ascii_lowercase();
-        lower.contains("d3d11") || lower.contains("direct3d") || lower.contains("videosink")
+        self.sink == VideoSink::D3d11 && self.kind == PlaybackFailureKind::Sink
     }
 }
 
 impl fmt::Display for PlaybackFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let prefix = match self.kind {
-            PlaybackFailureKind::Auth => "ошибка RTSP authentication",
-            PlaybackFailureKind::Network => "ошибка network подключения к RTSP host",
-            PlaybackFailureKind::Playback => "ошибка GStreamer playback",
-        };
-
-        write!(formatter, "{prefix}: {}", self.message)
+        formatter.write_str(match self.kind {
+            PlaybackFailureKind::Auth => {
+                "ошибка RTSP authentication. Проверьте имя и ключ текущего сеанса."
+            }
+            PlaybackFailureKind::Network => {
+                "Ошибка соединения RTSP. Проверьте адрес и состояние Host."
+            }
+            PlaybackFailureKind::Playback => {
+                "ошибка GStreamer playback. Проверьте видеокомпоненты и поток Host."
+            }
+            PlaybackFailureKind::Sink => {
+                "ошибка GStreamer playback. Не удалось вывести видео на экран."
+            }
+            PlaybackFailureKind::Closed => "Окно просмотра закрыто.",
+        })
     }
 }
 
@@ -352,71 +319,32 @@ mod tests {
     }
 
     #[test]
-    fn d3d11_playback_error_should_allow_fallback_retry() {
-        // Given
-        let error = PlaybackFailure::for_sink(
-            VideoSink::D3d11,
-            "missing element d3d11videosink".to_owned(),
-            PlaybackFailureKind::Playback,
-        );
-
-        // When
-        let result = error.into_result().unwrap_err().can_retry_with_fallback();
-
-        // Then
-        assert!(result);
+    fn d3d11_playback_error_should_allow_fallback_retry_once() {
+        let message = "missing element d3d11videosink";
+        let failure = PlaybackFailure::from_message(VideoSink::D3d11, message);
+        assert!(failure.can_retry_with_fallback());
+        let fallback = PlaybackFailure::from_message(VideoSink::Auto, message);
+        assert!(!fallback.can_retry_with_fallback());
     }
 
     #[test]
     fn closing_video_window_should_stop_without_fallback() {
         for sink in [VideoSink::D3d11, VideoSink::Auto] {
-            let error = PlaybackFailure::for_sink(
-                sink,
-                "GstD3D11VideoSink: Output window was closed".to_owned(),
-                PlaybackFailureKind::Playback,
-            );
+            let error =
+                PlaybackFailure::from_message(sink, "D3D11VideoSink: Output window was closed");
             assert!(error.into_result().is_ok());
         }
     }
 
     #[test]
-    fn auth_error_should_not_allow_fallback_retry() {
-        // Given
-        let error = PlaybackFailure::for_sink(
-            VideoSink::D3d11,
-            "401 Unauthorized".to_owned(),
-            PlaybackFailureKind::Auth,
-        );
-
-        // When
-        let result = error.can_retry_with_fallback();
-
-        // Then
-        assert!(!result);
-    }
-
-    #[test]
-    fn tcp_preflight_failure_message_should_include_firewall_next_action() {
-        // Given
-        let mut config = ViewerConfig::default();
-        config.connection.host = "192.168.1.139".to_owned();
-        config.connection.port = 8554;
-        let error = TcpPreflightError::Connect {
-            host: config.connection.host.clone(),
-            port: config.connection.port,
-            timeout_ms: 3000,
-            kind: TcpPreflightConnectKind::Timeout,
-            attempts: "192.168.1.139:8554: timed out".to_owned(),
-        };
-
-        // When
-        let message = tcp_preflight_failure_message(&config, &error);
-
-        // Then
-        assert!(message.contains("192.168.1.139:8554"));
-        assert!(message.contains("TCP timeout"));
-        assert!(message.contains("Windows Firewall"));
-        assert!(message.contains("Test-NetConnection -ComputerName 192.168.1.139 -Port 8554"));
-        assert!(message.contains("ScreenBridge Allow Host Firewall"));
+    fn auth_failure_should_hide_raw_messages_and_not_retry() {
+        let message =
+            "401 Unauthorized d3d11videosink rtsp://user:secret%22@127.0.0.1 Basic dXNlcjpwYXNz";
+        let error = PlaybackFailure::from_message(VideoSink::D3d11, message);
+        assert!(!error.can_retry_with_fallback());
+        let output = format!("{error} {error:?}");
+        assert!(output.contains("RTSP authentication"));
+        assert!(!output.contains("secret"));
+        assert!(!output.contains("dXNlcjpwYXNz"));
     }
 }

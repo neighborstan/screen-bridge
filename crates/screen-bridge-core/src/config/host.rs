@@ -1,12 +1,13 @@
 //! Host config schema и validation.
 
+use std::fmt;
 use std::net::Ipv4Addr;
 
 use serde::Deserialize;
 
 use crate::config::validate::{
-    invalid, validate_access_token, validate_logging, validate_non_empty, validate_one_of,
-    validate_port, validate_positive_u32, validate_stream_path, ConfigWarning,
+    invalid, validate_access_token, validate_auth_user, validate_logging, validate_non_empty,
+    validate_one_of, validate_port, validate_positive_u32, validate_stream_path, ConfigWarning,
 };
 use crate::config::{ConfigError, LoggingConfig};
 use crate::net::{self, Subnet};
@@ -54,7 +55,7 @@ impl HostConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 /// Настройки RTSP server на host side.
 pub struct ServerConfig {
@@ -68,6 +69,16 @@ pub struct ServerConfig {
     pub max_clients: u16,
 }
 
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind_ip", &self.bind_ip)
+            .field("port", &self.port)
+            .field("max_clients", &self.max_clients)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -79,7 +90,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 /// Настройки Basic auth и subnet allowlist.
 pub struct SecurityConfig {
@@ -89,6 +100,13 @@ pub struct SecurityConfig {
     pub access_token: Secret,
     /// Разрешенная IPv4 subnet или явное значение "any".
     pub allow_subnet: String,
+}
+
+impl fmt::Debug for SecurityConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // До проверки даже в соседнем поле может оказаться URL с паролем.
+        f.debug_struct("SecurityConfig").finish_non_exhaustive()
+    }
 }
 
 impl Default for SecurityConfig {
@@ -165,7 +183,7 @@ pub fn validate_host(mut config: HostConfig) -> Result<HostConfig, ConfigError> 
         );
     }
 
-    validate_non_empty("security.auth_user", &config.security.auth_user)?;
+    validate_auth_user("security.auth_user", &config.security.auth_user)?;
     validate_access_token(&config.security.access_token)?;
     let allow_subnet = validate_allow_subnet(&config.security.allow_subnet)?;
     if matches!(allow_subnet, Subnet::Any) {
@@ -199,10 +217,8 @@ pub fn validate_host(mut config: HostConfig) -> Result<HostConfig, ConfigError> 
 }
 
 fn validate_allow_subnet(value: &str) -> Result<Subnet, ConfigError> {
-    net::parse_subnet(value).map_err(|source| ConfigError::InvalidSubnet {
-        value: value.to_owned(),
-        source,
-    })
+    validate_non_empty("security.allow_subnet", value)?;
+    net::parse_subnet(value).map_err(|source| ConfigError::InvalidSubnet { source })
 }
 
 #[cfg(test)]
@@ -387,6 +403,43 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("security.allow_subnet"));
+    }
+
+    #[test]
+    fn invalid_subnet_should_not_reveal_a_pasted_url_before_or_after_validation() {
+        use std::error::Error;
+
+        let config = parse_host_toml(
+            r#"
+            [security]
+            access_token = "example-secret-1234"
+            allow_subnet = "rtsp://viewer:example-secret-1234@127.0.0.1/screen"
+        "#,
+        )
+        .unwrap();
+        assert!(!format!("{config:?}").contains("example-secret"));
+
+        let error = validate_host(config).unwrap_err();
+        assert!(error.to_string().contains("security.allow_subnet"));
+        assert!(!format!("{error} {error:?}").contains("example-secret"));
+        let source = error.source().unwrap();
+        assert!(!format!("{source} {source:?}").contains("example-secret"));
+    }
+
+    #[test]
+    fn validate_host_should_reject_embedded_credentials_and_control_characters() {
+        assert_invalid_field(
+            with_host_config(|config| config.server.stream_path = "/screen?token=example".into()),
+            "server.stream_path",
+        );
+        assert_invalid_field(
+            with_host_config(|config| config.security.auth_user = "viewer:example".into()),
+            "security.auth_user",
+        );
+        assert_invalid_field(
+            with_host_config(|config| config.security.allow_subnet = "any\n".into()),
+            "security.allow_subnet",
+        );
     }
 
     #[test]

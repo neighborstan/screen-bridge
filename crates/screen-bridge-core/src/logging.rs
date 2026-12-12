@@ -35,7 +35,11 @@ pub fn init(config: &LoggingConfig) -> Result<LoggingGuard, LoggingError> {
     fs::create_dir_all(&config.directory)?;
 
     let file_name_prefix = format!("{}.log", config.file_prefix);
-    let file_appender = tracing_appender::rolling::daily(&config.directory, file_name_prefix);
+    let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix(file_name_prefix)
+        .build(&config.directory)
+        .map_err(|error| LoggingError::Init(error.to_string()))?;
     let (file_writer, file_guard) = tracing_appender::non_blocking(file_appender);
 
     let stdout_layer = fmt::layer()

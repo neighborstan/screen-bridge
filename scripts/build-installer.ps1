@@ -2,6 +2,8 @@
 param(
     [string]$GStreamerRoot = "",
     [string]$InnoSetupCompiler = "",
+    [string]$OutputDirectory = "",
+    [string]$VcRedistDir = "",
     [switch]$NoInstallMissingTools,
     [switch]$SkipCargoBuild
 )
@@ -228,11 +230,30 @@ $projectRoot = Resolve-ProjectRoot
 $envScript = Join-Path -Path $projectRoot -ChildPath "scripts\env-gstreamer.ps1"
 
 . $envScript -Root $GStreamerRoot
+. "$PSScriptRoot\runtime-files.ps1"
+$crt = Get-ValidatedVcRuntime $VcRedistDir @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
 
 if (-not $SkipCargoBuild) {
-    cargo build --workspace --release
+    $target = Join-Path -Path $projectRoot -ChildPath "target"
+    $manifest = Join-Path -Path $projectRoot -ChildPath "Cargo.toml"
+    cargo build --manifest-path $manifest --locked --release --target-dir $target -p screen-bridge-host -p screen-bridge-viewer
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build --workspace --release failed."
+        throw "Failed to build Host and Viewer."
+    }
+
+    # Утилита должна объяснить ошибку комплекта даже на ПК без VC++ Runtime.
+    $previousFlags = $env:RUSTFLAGS
+    $previousEncoded = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $env:CARGO_ENCODED_RUSTFLAGS = $null
+        $env:RUSTFLAGS = "-C target-feature=+crt-static"
+        cargo build --manifest-path $manifest --locked --release --target-dir $target --bin screen-bridge-check --target x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to build the standalone connection checker."
+        }
+    } finally {
+        $env:RUSTFLAGS = $previousFlags
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncoded
     }
 }
 
@@ -241,18 +262,24 @@ $version = Read-WorkspaceVersion -CargoTomlPath (Join-Path -Path $projectRoot -C
 
 Assert-RequiredPath -Path (Join-Path -Path $projectRoot -ChildPath "target\release\screen-bridge-host.exe") -Description "Host release executable"
 Assert-RequiredPath -Path (Join-Path -Path $projectRoot -ChildPath "target\release\screen-bridge-viewer.exe") -Description "Viewer release executable"
+Assert-RequiredPath -Path (Join-Path -Path $projectRoot -ChildPath "target\x86_64-pc-windows-msvc\release\screen-bridge-check.exe") -Description "Connection checker"
 Assert-RequiredPath -Path (Join-Path -Path $gstreamerRoot -ChildPath "bin\gstreamer-1.0-0.dll") -Description "GStreamer core DLL"
 Assert-RequiredPath -Path (Join-Path -Path $gstreamerRoot -ChildPath "lib\gstreamer-1.0") -Description "GStreamer plugin directory"
 Assert-RequiredPath -Path (Join-Path -Path $gstreamerRoot -ChildPath "libexec\gstreamer-1.0\gst-plugin-scanner.exe") -Description "GStreamer plugin scanner"
 
 $distDirectory = Join-Path -Path $projectRoot -ChildPath "dist"
+if ($OutputDirectory) {
+    $distDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+}
 New-Item -ItemType Directory -Force -Path $distDirectory | Out-Null
 
 $iscc = Resolve-Iscc -RequestedPath $InnoSetupCompiler -NoInstallMissingTools:$NoInstallMissingTools
 $installerScript = Join-Path -Path $projectRoot -ChildPath "installer\screenbridge.iss"
 $arguments = @(
+    "/O$distDirectory",
     "/DProjectRoot=$projectRoot",
     "/DGStreamerRoot=$gstreamerRoot",
+    "/DVcRedistDir=$crt",
     "/DAppVersion=$version",
     $installerScript
 )

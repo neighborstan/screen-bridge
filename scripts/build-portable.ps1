@@ -8,30 +8,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-function Resolve-VcRedistDirectory {
-    param([string]$Directory)
-
-    if ($Directory) {
-        return (Resolve-Path -LiteralPath $Directory).ProviderPath
-    }
-
-    $paths = @()
-    if ($env:VCToolsRedistDir) {
-        $paths += Join-Path -Path $env:VCToolsRedistDir -ChildPath "x64\Microsoft.VC*.CRT"
-    }
-    foreach ($root in $env:ProgramFiles, ${env:ProgramFiles(x86)}) {
-        if ($root) {
-            $paths += "$root\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT"
-        }
-    }
-    $candidate = Get-ChildItem -Path $paths -Directory -ErrorAction SilentlyContinue |
-        Sort-Object -Property { $_.Parent.Parent.Name -as [version] } -Descending |
-        Select-Object -First 1
-    if (-not $candidate) {
-        throw "Visual C++ x64 runtime not found. Pass -VcRedistDir pointing to the Visual Studio x64\Microsoft.VC143.CRT directory."
-    }
-    return $candidate.FullName
-}
+. "$PSScriptRoot\runtime-files.ps1"
 
 function Invoke-PortableCargoBuild {
     param([string[]]$BuildArguments)
@@ -59,16 +36,7 @@ function Add-PortableFile {
         throw "Expected a regular file at $Path."
     }
     if ($file.Extension -in ".exe", ".dll") {
-        $reader = [IO.BinaryReader]::new($file.OpenRead())
-        try {
-            $reader.BaseStream.Position = 0x3c
-            $reader.BaseStream.Position = $reader.ReadUInt32()
-            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
-                throw "Expected an x64 Windows binary at $Path."
-            }
-        } finally {
-            $reader.Dispose()
-        }
+        Assert-ScreenBridgeX64 $file.FullName
     }
     $files.Add($Entry.Replace("\", "/"), $file.FullName)
 }
@@ -172,7 +140,7 @@ try {
         $previousHash = (Get-FileHash -LiteralPath $destination).Hash
     }
 
-    $crt = Resolve-VcRedistDirectory $VcRedistDir
+    $crt = Get-ValidatedVcRuntime $VcRedistDir $crtFiles
     foreach ($name in $crtFiles) {
         Add-PortableFile (Join-Path -Path $crt -ChildPath $name) "bin/$name"
     }
@@ -206,7 +174,7 @@ try {
     $env:SCREENBRIDGE_PORTABLE_PAYLOAD = $payload
     $env:CARGO_ENCODED_RUSTFLAGS = $null
     $env:RUSTFLAGS = "-C target-feature=+crt-static"
-    $launcher = Invoke-PortableCargoBuild @("-p", "screen-bridge-portable", "--target", $triple)
+    $launcher = Invoke-PortableCargoBuild @("--bin", "screen-bridge-portable", "--target", $triple)
     [IO.File]::Copy($launcher["screen-bridge-portable"], $candidate)
     if ($replace) {
         if ((Get-FileHash -LiteralPath $destination).Hash -ne $previousHash) {

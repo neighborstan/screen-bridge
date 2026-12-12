@@ -15,8 +15,8 @@ fn main() -> Result<()> {
 
     if cli.diagnose {
         let report = screen_bridge_host::diagnose(cli.config.as_deref());
-        print!("{report}");
-        if report.has_failures() {
+        println!("{report}");
+        if report.has_errors() {
             std::process::exit(1);
         }
 
