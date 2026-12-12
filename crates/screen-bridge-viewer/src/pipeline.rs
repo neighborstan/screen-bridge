@@ -24,11 +24,21 @@ impl VideoSink {
 }
 
 /// Raw и sanitized варианты одного viewer launch string.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ViewerLaunch {
     raw: String,
     sanitized: String,
     sink: VideoSink,
+}
+
+impl std::fmt::Debug for ViewerLaunch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ViewerLaunch")
+            .field("sanitized", &self.sanitized)
+            .field("sink", &self.sink)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ViewerLaunch {
@@ -148,7 +158,8 @@ mod tests {
         let launch = build_launch(&config, VideoSink::D3d11);
 
         // Then
-        assert!(launch.sanitized().contains("user-pw=\"val**********234\""));
+        assert!(launch.sanitized().contains("user-pw=\"********\""));
+        assert!(!format!("{launch:?}").contains("valid-token"));
         assert!(!launch
             .sanitized()
             .contains(config.connection.access_token.as_str()));

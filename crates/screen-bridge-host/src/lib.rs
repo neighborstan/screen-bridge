@@ -12,7 +12,7 @@ mod subnet_guard;
 mod url;
 
 use anyhow::{Context, Result};
-use screen_bridge_core::config::HostConfig;
+use screen_bridge_core::config::{HostConfig, StopMode};
 use screen_bridge_core::net;
 
 pub use diagnose::{diagnose, DiagnosticReport};
@@ -24,6 +24,11 @@ use crate::subnet_guard::SubnetGuard;
 
 /// Запускает host RTSP server по уже загруженному и проверенному config.
 pub fn run(config: HostConfig) -> Result<()> {
+    run_with_stop_mode(config, StopMode::CtrlC)
+}
+
+/// Запускает Host до Ctrl+C или закрытия канала управления.
+pub fn run_with_stop_mode(config: HostConfig, stop_mode: StopMode) -> Result<()> {
     let subnet_guard = SubnetGuard::new(&config.security.allow_subnet)?;
     gstreamer::init().context("не удалось инициализировать GStreamer")?;
 
@@ -54,9 +59,10 @@ pub fn run(config: HostConfig) -> Result<()> {
         "Firewall: if remote viewers cannot connect, use Start Menu shortcut \"ScreenBridge Allow Host Firewall\" or allow inbound TCP port {}.",
         server.port()
     );
-    println!("Press Ctrl+C to stop.");
-
-    server.run_until_ctrl_c()?;
+    if matches!(stop_mode, StopMode::CtrlC) {
+        println!("Press Ctrl+C to stop.");
+    }
+    server.run_until_stopped(stop_mode)?;
 
     Ok(())
 }

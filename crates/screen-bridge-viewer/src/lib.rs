@@ -8,4 +8,4 @@ mod pipeline;
 mod run;
 
 pub use pipeline::{build_launch, VideoSink, ViewerLaunch};
-pub use run::run;
+pub use run::{run, run_with_stop_mode};

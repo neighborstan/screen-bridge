@@ -122,6 +122,6 @@ mod tests {
 
         // Then
         assert!(!url.contains(config.security.access_token.as_str()));
-        assert!(url.contains("val**********234"));
+        assert!(url.contains("viewer:********@"));
     }
 }

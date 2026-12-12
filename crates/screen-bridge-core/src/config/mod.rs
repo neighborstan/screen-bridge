@@ -1,10 +1,10 @@
 //! Конфиги host и viewer.
 //!
-//! `parse_*_toml` только читает TOML в структуры. `load_*` читает файл и
-//! применяет validation, поэтому example configs с placeholder token не
-//! подходят для запуска без ручной правки.
+//! `parse_*_toml` только разбирает TOML. При загрузке из файла и stdin
+//! действуют одинаковые правила проверки настроек.
 
 mod host;
+mod session;
 mod validate;
 mod viewer;
 
@@ -18,12 +18,16 @@ use thiserror::Error;
 pub use host::{
     validate_host, CaptureConfig, HostConfig, SecurityConfig, ServerConfig, VideoConfig,
 };
+pub use session::{load_host_session, load_viewer_session, StopMode};
 pub use validate::{ConfigWarning, MIN_ACCESS_TOKEN_CHARS};
 pub use viewer::{validate_viewer, ConnectionConfig, PlaybackConfig, ViewerConfig};
 
 #[derive(Debug, Error)]
 /// Ошибки чтения, разбора и проверки config files.
 pub enum ConfigError {
+    /// Канал передачи настроек сеанса недоступен.
+    #[error("не удалось прочитать настройки сеанса из stdin или следить за его закрытием: {0}")]
+    Session(#[source] io::Error),
     /// Config file не удалось прочитать с диска.
     #[error("не удалось прочитать config `{path}`: {source}")]
     Read {
@@ -33,9 +37,12 @@ pub enum ConfigError {
         #[source]
         source: io::Error,
     },
-    /// TOML синтаксически неверный или не совпадает со schema.
-    #[error("не удалось разобрать TOML config: {0}")]
-    Toml(#[from] toml::de::Error),
+    /// Ошибка синтаксиса или структуры TOML. Исходная строка может содержать пароль.
+    #[error("не удалось разобрать TOML{location}. Проверьте имена полей, типы и кавычки")]
+    Toml {
+        /// Номер строки, если его удалось определить.
+        location: String,
+    },
     /// Значение прошло TOML parsing, но нарушает правила MVP.
     #[error("неверное значение `{field}`: {message}")]
     InvalidValue {
@@ -82,12 +89,28 @@ impl Default for LoggingConfig {
 
 /// Разбирает host TOML без validation.
 pub fn parse_host_toml(input: &str) -> Result<HostConfig, ConfigError> {
-    toml::from_str(input).map_err(ConfigError::Toml)
+    toml::from_str(input).map_err(|error| toml_error(input, error))
 }
 
 /// Разбирает viewer TOML без validation.
 pub fn parse_viewer_toml(input: &str) -> Result<ViewerConfig, ConfigError> {
-    toml::from_str(input).map_err(ConfigError::Toml)
+    toml::from_str(input).map_err(|error| toml_error(input, error))
+}
+
+fn toml_error(input: &str, error: toml::de::Error) -> ConfigError {
+    // Даже Debug и цепочка source() у ошибки парсера могут показать входной TOML.
+    let location = error
+        .span()
+        .map(|span| {
+            let line = 1 + input
+                .bytes()
+                .take(span.start)
+                .filter(|&b| b == b'\n')
+                .count();
+            format!(" в строке {line}")
+        })
+        .unwrap_or_default();
+    ConfigError::Toml { location }
 }
 
 /// Читает host config из файла и проверяет его по правилам MVP.
@@ -113,4 +136,26 @@ fn read_config(path: &Path) -> Result<String, ConfigError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::*;
+
+    #[test]
+    fn toml_errors_should_only_report_location_without_secret_or_source() {
+        let host = "[security]\r\naccess_token = \"example-secret-1234\r\n";
+        let viewer = "[connection]\naccess_token = [\"example-secret-1234\"]";
+
+        for error in [
+            parse_host_toml(host).unwrap_err(),
+            parse_viewer_toml(viewer).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("строке 2"));
+            assert!(!format!("{error} {error:?}").contains("example-secret"));
+            assert!(error.source().is_none());
+        }
+    }
 }

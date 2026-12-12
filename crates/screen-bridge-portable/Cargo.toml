@@ -1,0 +1,22 @@
+[package]
+name = "screen-bridge-portable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+getrandom = "0.4.4"
+if-addrs.workspace = true
+ipnet.workspace = true
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["combobox", "notice"] }
+sha2 = "0.10.9"
+tempfile = "3.27"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[dev-dependencies]
+screen-bridge-core.workspace = true

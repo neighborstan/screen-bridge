@@ -4,9 +4,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
-const VISIBLE_PREFIX_CHARS: usize = 3;
-const VISIBLE_SUFFIX_CHARS: usize = 3;
-const MAX_MASK_CHARS: usize = 11;
+const MASK: &str = "********";
 
 #[derive(Clone, Deserialize, Eq, Hash, PartialEq)]
 #[serde(transparent)]
@@ -33,16 +31,13 @@ impl Secret {
 
 impl fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("Secret")
-            .field(&self.masked())
-            .finish()
+        formatter.debug_tuple("Secret").field(&MASK).finish()
     }
 }
 
 impl fmt::Display for Secret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.masked())
+        formatter.write_str(MASK)
     }
 }
 
@@ -58,27 +53,9 @@ impl From<String> for Secret {
     }
 }
 
-/// Маскирует token по единому правилу проекта.
-pub fn mask_token(token: &str) -> String {
-    let chars = token.chars().collect::<Vec<_>>();
-    let len = chars.len();
-
-    if len == 0 {
-        return "***".to_owned();
-    }
-
-    if len <= VISIBLE_PREFIX_CHARS + VISIBLE_SUFFIX_CHARS {
-        return "*".repeat(len);
-    }
-
-    let prefix = chars.iter().take(VISIBLE_PREFIX_CHARS).collect::<String>();
-    let suffix = chars
-        .iter()
-        .skip(len - VISIBLE_SUFFIX_CHARS)
-        .collect::<String>();
-    let mask_len = (len - VISIBLE_PREFIX_CHARS - VISIBLE_SUFFIX_CHARS).min(MAX_MASK_CHARS);
-
-    format!("{prefix}{}{suffix}", "*".repeat(mask_len))
+/// Скрывает содержимое и длину токена.
+pub fn mask_token(_token: &str) -> String {
+    MASK.to_owned()
 }
 
 #[cfg(test)]
@@ -86,15 +63,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mask_token_should_match_project_example() {
-        // Given
-        let token = "change-me-please-16";
-
-        // When
-        let result = mask_token(token);
-
-        // Then
-        assert_eq!(result, "cha***********-16");
+    fn mask_should_not_depend_on_secret_length_or_content() {
+        for token in ["", "short", "change-me-please-16", "символы и пробелы"] {
+            assert_eq!(mask_token(token), "********");
+        }
     }
 
     #[test]
@@ -107,7 +79,7 @@ mod tests {
 
         // Then
         assert!(!result.contains(token.as_str()));
-        assert_eq!(result, "val**********234");
+        assert_eq!(result, "********");
     }
 
     #[test]
@@ -120,18 +92,6 @@ mod tests {
 
         // Then
         assert!(!result.contains(token.as_str()));
-        assert!(result.contains("Secret"));
-    }
-
-    #[test]
-    fn short_token_should_be_fully_masked() {
-        // Given
-        let token = "short";
-
-        // When
-        let result = mask_token(token);
-
-        // Then
-        assert_eq!(result, "*****");
+        assert_eq!(result, "Secret(\"********\")");
     }
 }
