@@ -12,13 +12,38 @@ ScreenBridge - Windows-приложение для просмотра экран
 
 Стек: Rust + official GStreamer MSVC + H.264 + RTSP/TCP + Basic auth.
 
-## Требования
+## Запуск без установки
+
+Скопируйте один и тот же `ScreenBridge.exe` на оба ПК с Windows 10/11 x64.
+Устанавливать Rust и GStreamer для запуска не нужно.
+
+1. На компьютере, чей экран нужно показать, откройте приложение. В разделе
+   Host выберите адрес домашней сети и нажмите "Показать мой экран".
+2. На втором ПК откройте приложение. В разделе Viewer введите IPv4 и ключ
+   из окна Host. Нажмите "Подключиться". Видео откроется в отдельном окне.
+3. Чтобы прекратить показ, нажмите "Остановить" на Host или закройте его окно.
+   При новом запуске показа создается новый ключ.
+
+Используйте только доверенную сеть. Видео и учетные данные RTSP передаются
+без шифрования. Если Windows запрашивает доступ для Host, проверьте программу
+и профиль сети. Для соединения нужен входящий TCP на порт 8554 на стороне
+Host. Для теста на одном ПК откройте две копии, выберите "Только этот ПК"
+и подключитесь к `127.0.0.1`.
+
+При первом запуске файлы распаковываются в
+`%LOCALAPPDATA%\ScreenBridge\Portable\runtime`. При следующих запусках
+приложение проверяет их и использует повторно. Журналы находятся в соседнем
+каталоге `logs`. Portable не использует TOML установленной версии.
+
+## Сборка из исходников
 
 - Windows 10/11 x64.
 - Rust stable `x86_64-pc-windows-msvc`.
 - Official GStreamer Windows MSVC runtime + devel одной версии.
+- Для portable нужны Windows SDK и распространяемые DLL Visual C++ x64
+  из Visual Studio Build Tools.
 
-## Проверка окружения
+### Проверка окружения
 
 ```powershell
 .\scripts\check-gstreamer.ps1
@@ -30,7 +55,18 @@ ScreenBridge - Windows-приложение для просмотра экран
 Exit code `0` - окружение готово. Exit code `1` - есть критическая проблема,
 которую нужно исправить перед GStreamer smoke.
 
-## Сборка installer
+### Сборка portable
+
+```powershell
+.\scripts\build-portable.ps1
+```
+
+Результат - `dist\ScreenBridge.exe`. Если сборка не находит библиотеки
+Visual C++, передайте `-VcRedistDir` с путем к каталогу x64
+`Microsoft.VC143.CRT`. Проверка собранного файла в PowerShell 7
+выполняется командой `.\scripts\test-portable.ps1`.
+
+### Сборка дополнительного установщика
 
 ```powershell
 .\scripts\build-installer.ps1
@@ -52,7 +88,7 @@ dist\ScreenBridge-0.1.0-windows-x64-setup.exe
 .\scripts\build-installer.ps1 -NoInstallMissingTools
 ```
 
-## Установка и запуск
+## Запуск установленной версии
 
 Запустите installer из `dist\`:
 
@@ -155,24 +191,16 @@ screen.
 Test-NetConnection -ComputerName <host-ip> -Port 8554
 ```
 
-Если `TcpTestSucceeded` равен `False`, viewer не дошел до RTSP authentication
-или GStreamer playback. Чаще всего входящий TCP port блокирует Windows Firewall
-на host-компьютере.
+Если `TcpTestSucceeded` равен `False`, проверьте, что Host запущен, адрес
+совпадает с текущим адресом Host и оба ПК находятся в одной домашней сети.
+При выборе "Только этот ПК" подключения с других компьютеров невозможны.
 
-В установленной версии используйте Start Menu shortcut:
-
-```text
-ScreenBridge Allow Host Firewall
-```
-
-Windows покажет UAC/Admin prompt. После подтверждения shortcut создаст или
-обновит inbound rule для ScreenBridge Host.
-
-То же действие из elevated PowerShell:
-
-```powershell
-.\scripts\add-firewall-rule.ps1 -Port 8554 -Profile Any
-```
+Проверьте правила брандмауэра на стороне Host. Для portable путь к
+`screen-bridge-host.exe` находится внутри каталога `runtime` и может меняться
+при обновлении. Ограничивайте доступ программой Host, частным профилем,
+домашней подсетью и TCP-портом Host. Ярлык установленной версии
+`ScreenBridge Allow Host Firewall` разрешает порт для всех профилей и
+программ. Для portable такое широкое разрешение не требуется.
 
 Если host привязан к LAN IP, проверка `127.0.0.1:8554` на host может быть
 `False`. Это нормально. Проверяйте именно IP из строки `Bind: <host-ip>:8554`.

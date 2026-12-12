@@ -3,6 +3,7 @@ members = [
     "crates/screen-bridge-core",
     "crates/screen-bridge-host",
     "crates/screen-bridge-viewer",
+    "crates/screen-bridge-portable",
 ]
 resolver = "2"
 

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -8,7 +8,11 @@ use clap::Parser;
 #[command(version)]
 #[command(about = "ScreenBridge RTSP host")]
 pub(crate) struct Cli {
-    #[arg(long, value_name = "PATH", help = "Path to host TOML config")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Path to host TOML config or - for the portable launcher pipe"
+    )]
     pub(crate) config: Option<PathBuf>,
 
     #[arg(
@@ -23,6 +27,17 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    pub(crate) fn use_stdin_config(&self) -> Result<bool> {
+        let stdin = self
+            .config
+            .as_ref()
+            .is_some_and(|path| path.as_os_str() == "-");
+        if stdin && (self.diagnose || self.print_vlc_url) {
+            bail!("--config - нельзя использовать с --diagnose или --print-vlc-url. Укажите путь к файлу");
+        }
+        Ok(stdin)
+    }
+
     pub(crate) fn required_config_path(&self) -> Result<&Path> {
         self.config
             .as_deref()
@@ -71,5 +86,18 @@ mod tests {
 
         // Then
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn stdin_should_only_be_available_for_streaming() {
+        let args = ["screen-bridge-host", "--config", "-"];
+        assert!(Cli::try_parse_from(args)
+            .unwrap()
+            .use_stdin_config()
+            .unwrap());
+        for flag in ["--diagnose", "--print-vlc-url"] {
+            let cli = Cli::try_parse_from(args.into_iter().chain([flag])).unwrap();
+            assert!(cli.use_stdin_config().is_err());
+        }
     }
 }

@@ -7,7 +7,11 @@ use clap::Parser;
 #[command(version)]
 #[command(about = "ScreenBridge RTSP viewer")]
 pub(crate) struct Cli {
-    #[arg(long, value_name = "PATH", help = "Path to viewer TOML config")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "Path to viewer TOML config or - for the portable launcher pipe"
+    )]
     pub(crate) config: PathBuf,
 }
 
@@ -37,5 +41,11 @@ mod tests {
 
         // Then
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cli_should_accept_stdin() {
+        let cli = Cli::try_parse_from(["screen-bridge-viewer", "--config", "-"]).unwrap();
+        assert_eq!(cli.config.as_os_str(), "-");
     }
 }

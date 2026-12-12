@@ -3,6 +3,7 @@
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use gstreamer_rtsp_server::gst_rtsp;
@@ -11,7 +12,7 @@ use gstreamer_rtsp_server::{
     glib, RTSPAuth, RTSPClient, RTSPFilterResult, RTSPMediaFactory, RTSPServer, RTSPSession,
     RTSPSessionPool,
 };
-use screen_bridge_core::config::{SecurityConfig, ServerConfig};
+use screen_bridge_core::config::{SecurityConfig, ServerConfig, StopMode};
 
 use crate::auth;
 use crate::peer_ip::{self, PeerAddress};
@@ -87,14 +88,26 @@ impl HostServer {
         &self.stream_path
     }
 
-    pub(crate) fn run_until_ctrl_c(self) -> Result<()> {
+    pub(crate) fn run_until_stopped(self, mode: StopMode) -> Result<()> {
         let stop_loop = self.main_loop.clone();
-        ctrlc::set_handler(move || {
-            println!("Shutting down ScreenBridge host...");
-            tracing::info!("Ctrl+C received; shutting down host");
-            stop_loop.quit();
-        })
-        .context("не удалось установить Ctrl+C handler")?;
+        match mode {
+            StopMode::CtrlC => ctrlc::set_handler(move || {
+                println!("Shutting down ScreenBridge host...");
+                tracing::info!("Ctrl+C received; shutting down host");
+                stop_loop.quit();
+            })
+            .context("не удалось установить Ctrl+C handler")?,
+            StopMode::Launcher(closed) => {
+                // Запрос остановки мог прийти еще до запуска цикла GLib.
+                glib::timeout_add_local(Duration::from_millis(100), move || {
+                    if matches!(closed.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                        return glib::ControlFlow::Continue;
+                    }
+                    stop_loop.quit();
+                    glib::ControlFlow::Break
+                });
+            }
+        }
 
         self.main_loop.run();
         self.source_id.remove();

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use gstreamer::prelude::*;
 use gstreamer::{self as gst, MessageView};
-use screen_bridge_core::config::ViewerConfig;
+use screen_bridge_core::config::{StopMode, ViewerConfig};
 use screen_bridge_core::net::{self, TcpPreflightConnectKind, TcpPreflightError};
 
 use crate::pipeline::{self, VideoSink, ViewerLaunch};
@@ -16,14 +16,26 @@ const TCP_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Запускает viewer playback по уже загруженному и проверенному config.
 pub fn run(config: ViewerConfig) -> Result<()> {
+    run_with_stop_mode(config, StopMode::CtrlC)
+}
+
+/// Запускает Viewer до конца потока, Ctrl+C или закрытия канала управления.
+pub fn run_with_stop_mode(config: ViewerConfig, mode: StopMode) -> Result<()> {
     check_rtsp_tcp_preflight(&config)?;
     gst::init().context("не удалось инициализировать GStreamer")?;
 
-    let (stop_sender, stop_receiver) = mpsc::channel();
-    ctrlc::set_handler(move || {
-        let _ = stop_sender.send(());
-    })
-    .context("не удалось установить Ctrl+C handler")?;
+    let stop_receiver = match mode {
+        StopMode::CtrlC => {
+            let (stop_sender, stop_receiver) = mpsc::channel();
+            ctrlc::set_handler(move || {
+                let _ = stop_sender.send(());
+            })
+            .context("не удалось установить Ctrl+C handler")?;
+            println!("Press Ctrl+C to stop.");
+            stop_receiver
+        }
+        StopMode::Launcher(closed) => closed,
+    };
 
     let primary = pipeline::build_launch(&config, VideoSink::D3d11);
     match run_launch(&primary, &config, &stop_receiver) {
@@ -104,6 +116,9 @@ fn run_launch(
     config: &ViewerConfig,
     stop_receiver: &mpsc::Receiver<()>,
 ) -> Result<(), PlaybackFailure> {
+    if stop_requested(stop_receiver) {
+        return Ok(());
+    }
     tracing::info!(
         sink = ?launch.sink(),
         pipeline = launch.sanitized(),
@@ -131,6 +146,10 @@ fn run_launch(
     result
 }
 
+fn stop_requested(stop_receiver: &mpsc::Receiver<()>) -> bool {
+    !matches!(stop_receiver.try_recv(), Err(mpsc::TryRecvError::Empty))
+}
+
 fn play_pipeline(
     pipeline: &gst::Pipeline,
     sink: VideoSink,
@@ -153,11 +172,11 @@ fn play_pipeline(
         )
     })?;
 
-    println!("ScreenBridge viewer is running. Press Ctrl+C to stop.");
+    println!("ScreenBridge viewer is running.");
 
     loop {
-        if stop_receiver.try_recv().is_ok() {
-            tracing::info!("Ctrl+C received; stopping viewer");
+        if stop_requested(stop_receiver) {
+            tracing::info!("Stop requested; stopping viewer");
             return Ok(());
         }
 
@@ -171,7 +190,7 @@ fn play_pipeline(
                     return Ok(());
                 }
                 MessageView::Error(error) => {
-                    return Err(playback_failure_from_bus_error(error, sink, config));
+                    return playback_failure_from_bus_error(error, sink, config).into_result();
                 }
                 _ => {}
             }
@@ -267,6 +286,19 @@ impl PlaybackFailure {
         }
     }
 
+    fn into_result(self) -> Result<(), Self> {
+        // D3D11 сообщает о закрытии окна пользователем через ошибку шины.
+        // Штатный выход не должен открывать второе окно через резервный sink.
+        if self
+            .message
+            .to_ascii_lowercase()
+            .contains("output window was closed")
+        {
+            return Ok(());
+        }
+        Err(self)
+    }
+
     fn can_retry_with_fallback(&self) -> bool {
         if self.sink != VideoSink::D3d11 || self.kind != PlaybackFailureKind::Playback {
             return false;
@@ -329,10 +361,22 @@ mod tests {
         );
 
         // When
-        let result = error.can_retry_with_fallback();
+        let result = error.into_result().unwrap_err().can_retry_with_fallback();
 
         // Then
         assert!(result);
+    }
+
+    #[test]
+    fn closing_video_window_should_stop_without_fallback() {
+        for sink in [VideoSink::D3d11, VideoSink::Auto] {
+            let error = PlaybackFailure::for_sink(
+                sink,
+                "GstD3D11VideoSink: Output window was closed".to_owned(),
+                PlaybackFailureKind::Playback,
+            );
+            assert!(error.into_result().is_ok());
+        }
     }
 
     #[test]
