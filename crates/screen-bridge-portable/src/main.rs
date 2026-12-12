@@ -2,6 +2,7 @@
 
 mod bundle;
 mod check;
+mod clipboard;
 mod runtime;
 mod session;
 mod window;

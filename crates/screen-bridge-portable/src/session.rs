@@ -32,6 +32,34 @@ pub(crate) struct Session {
     pub(crate) network: Ipv4Net,
 }
 
+// Не выводить через Debug. Ключ действует до остановки Host.
+pub(crate) struct Invitation {
+    pub(crate) address: Ipv4Addr,
+    pub(crate) key: String,
+}
+
+impl Invitation {
+    pub(crate) fn text(&self) -> String {
+        format!("ScreenBridge {} {}", self.address, self.key)
+    }
+
+    pub(crate) fn parse(text: &str, networks: &[(String, Ipv4Net)]) -> Result<Self> {
+        const INVALID: &str = "Скопируйте сообщение с IP и ключом целиком и повторите вставку.";
+        let mut parts = text.split_whitespace();
+        let first = parts.next().context(INVALID)?;
+        let ip = if first.eq_ignore_ascii_case("ScreenBridge") {
+            parts.next().context(INVALID)?
+        } else {
+            first
+        };
+        let key = parts.next().context(INVALID)?;
+        ensure!(parts.next().is_none(), INVALID);
+        // Те же ограничения на сеть и ключ, что при ручном вводе.
+        let session = Session::viewer(ip, key, networks)?;
+        Ok(session.invitation())
+    }
+}
+
 impl Session {
     pub(crate) fn host(network: Ipv4Net) -> Result<Self> {
         ensure!(
@@ -97,7 +125,14 @@ impl Session {
         })
     }
 
-    pub(crate) fn display_key(&self) -> String {
+    pub(crate) fn invitation(&self) -> Invitation {
+        Invitation {
+            address: self.address,
+            key: self.display_key(),
+        }
+    }
+
+    fn display_key(&self) -> String {
         self.key
             .as_bytes()
             .chunks(4)
@@ -143,6 +178,49 @@ mod tests {
         assert_eq!(host.security.access_token, viewer.connection.access_token);
         assert_eq!(host.server.port, viewer.connection.port);
         assert_eq!(host.server.max_clients, 1);
+    }
+
+    #[test]
+    fn invitation_carries_only_the_active_ip_and_grouped_key() {
+        let net = "192.168.10.43/23".parse().unwrap();
+        let networks = [("Wi-Fi".into(), net)];
+        let host = Session::host(net).unwrap();
+        let text = host.invitation().text();
+        assert!(text == format!("ScreenBridge 192.168.10.43 {}", host.display_key()));
+        let pasted = Invitation::parse(&text, &networks).unwrap();
+        let viewer = Session::viewer(&pasted.address.to_string(), &pasted.key, &networks).unwrap();
+        assert!(viewer.address == host.address && viewer.key == host.key);
+    }
+
+    #[test]
+    fn messenger_whitespace_case_and_unlabelled_text_are_accepted() {
+        let networks = [("Local".into(), "127.0.0.1/32".parse().unwrap())];
+        for text in [
+            "  ScreenBridge\u{a0}127.0.0.1\r\nABCD-EFGH-JKLM-NPQR\n",
+            "127.0.0.1 abcdefghjklmnpqr",
+        ] {
+            let pasted = Invitation::parse(text, &networks).unwrap();
+            assert_eq!(pasted.address, Ipv4Addr::LOCALHOST);
+            assert!(pasted.key == "ABCD-EFGH-JKLM-NPQR");
+        }
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_invitation_never_echoes_the_message() {
+        let networks = [("LAN".into(), "10.0.0.42/24".parse().unwrap())];
+        for text in [
+            "",
+            "ScreenBridge 10.0.0.5",
+            "ScreenBridge 10.0.0.5 ABCDE",
+            "ScreenBridge 10.0.0.5 ABCD-EFGH-JKLM-NPQ0",
+            "ScreenBridge 10.0.1.5 ABCD-EFGH-JKLM-NPQR",
+            "ScreenBridge 10.0.0.5:8554 ABCD-EFGH-JKLM-NPQR",
+            "ScreenBridge rtsp://10.0.0.5 ABCD-EFGH-JKLM-NPQR",
+            "ScreenBridge 10.0.0.5 ABCD-EFGH-JKLM-NPQR\n10.0.0.4 ABCD-EFGH-JKLM-NPQR",
+        ] {
+            let error = Invitation::parse(text, &networks).err().unwrap();
+            assert!(!format!("{error:#}").contains("ABCD"));
+        }
     }
 
     #[test]

@@ -10,14 +10,15 @@ use anyhow::{ensure, Context, Result};
 use ipnet::Ipv4Net;
 use native_windows_gui::{self as nwg, Event};
 
-use crate::runtime;
-use crate::session::{Role, Session};
+use crate::session::{Invitation, Role, Session};
+use crate::{clipboard, runtime};
 use screen_bridge_portable::{interfaces, Confirmation};
 
 enum Update {
     Prepared,
     Preferred(Ipv4Net),
-    Started(Role, Option<String>),
+    HostReady(Invitation),
+    ViewerReady,
     Confirm(Confirmation),
     Finished(Result<()>),
     Checked(Result<String>),
@@ -32,6 +33,9 @@ struct App {
     address: nwg::TextInput,
     host_key: nwg::TextInput,
     viewer_key: nwg::TextInput,
+    invitation: RefCell<Option<Invitation>>,
+    copy: nwg::Button,
+    paste: nwg::Button,
     host: nwg::Button,
     viewer: nwg::Button,
     check_host: nwg::Button,
@@ -85,13 +89,15 @@ pub(crate) fn run() -> Result<()> {
                         let progress = notify.clone();
                         let prompt = notify.clone();
                         scope.spawn(move || {
-                            let role = session.role;
-                            let key = (role == Role::Host).then(|| session.display_key());
+                            let ready = match session.role {
+                                Role::Host => Update::HostReady(session.invitation()),
+                                Role::Viewer => Update::ViewerReady,
+                            };
                             let result = runtime.run(
                                 session,
                                 stop,
                                 move |request| prompt(Update::Confirm(request)),
-                                move || progress(Update::Started(role, key)),
+                                move || progress(ready),
                             );
                             finished(Update::Finished(result));
                         });
@@ -118,6 +124,16 @@ pub(crate) fn run() -> Result<()> {
                 }
             }
             Event::OnButtonClick if control == ui.stop.handle => ui.stop_session(),
+            Event::OnButtonClick if control == ui.copy.handle || control == ui.paste.handle => {
+                let result = if control == ui.copy.handle {
+                    ui.copy_invitation()
+                } else {
+                    ui.paste_invitation()
+                };
+                if let Err(error) = result {
+                    ui.status.set_text(&error.to_string());
+                }
+            }
             Event::OnComboBoxDropdown if control == ui.adapter.handle => {
                 if let Err(error) = ui.refresh_networks() {
                     ui.status.set_text(&error.to_string());
@@ -165,7 +181,7 @@ impl App {
         nwg::Window::builder()
             .title("ScreenBridge")
             .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX)
-            .size((690, 440))
+            .size((690, 490))
             .center(true)
             .build(&mut window)?;
         let notice = nwg::Notice::create(&window)?;
@@ -191,7 +207,7 @@ impl App {
         let mut warning = nwg::Label::default();
         nwg::Label::builder()
             .parent(&window)
-            .position((24, 327))
+            .position((24, 377))
             .size((640, 24))
             .text("Только для доверенной сети. Экран и ключ передаются без шифрования.")
             .build(&mut warning)?;
@@ -237,15 +253,17 @@ impl App {
                 .build(&mut button)?;
             Ok(button)
         };
-        let host = button(24, 218, 304, "Показать мой экран")?;
-        let viewer = button(362, 218, 304, "Подключиться")?;
-        let check_host = button(24, 268, 304, "Проверить Host")?;
-        let check_viewer = button(362, 268, 304, "Проверить подключение")?;
-        let stop = button(516, 371, 150, "Остановить")?;
+        let copy = button(24, 218, 304, "Скопировать IP и ключ")?;
+        let paste = button(362, 218, 304, "Вставить IP и ключ")?;
+        let host = button(24, 268, 304, "Показать мой экран")?;
+        let viewer = button(362, 268, 304, "Подключиться")?;
+        let check_host = button(24, 318, 304, "Проверить Host")?;
+        let check_viewer = button(362, 318, 304, "Проверить подключение")?;
+        let stop = button(516, 421, 150, "Остановить")?;
         let mut status = nwg::Label::default();
         nwg::Label::builder()
             .parent(&window)
-            .position((24, 364))
+            .position((24, 414))
             .size((474, 66))
             .text("Подготовка ScreenBridge. Первый запуск может занять некоторое время.")
             .build(&mut status)?;
@@ -257,6 +275,9 @@ impl App {
             address,
             host_key,
             viewer_key,
+            invitation: RefCell::new(None),
+            copy,
+            paste,
             host,
             viewer,
             check_host,
@@ -269,6 +290,34 @@ impl App {
             _labels: labels,
             _heading: heading,
         })
+    }
+
+    fn copy_invitation(&self) -> Result<()> {
+        let invitation = self.invitation.borrow();
+        let value = invitation.as_ref().context("Сначала запустите Host.")?;
+        clipboard::write(&self.window, &value.text())?;
+        self.status.set_text(if value.address.is_loopback() {
+            "IP и ключ скопированы. Адрес 127.0.0.1 работает только на этом ПК."
+        } else {
+            "IP и ключ скопированы. Отправьте их только тому, кому показываете экран."
+        });
+        Ok(())
+    }
+
+    fn paste_invitation(&self) -> Result<()> {
+        let text = clipboard::read(&self.window)?;
+        let invitation = Invitation::parse(&text, &interfaces()?)?;
+        self.address.set_text(&invitation.address.to_string());
+        self.viewer_key.set_text(&invitation.key);
+        self.status
+            .set_text("IP и ключ вставлены. Проверьте адрес и нажмите Подключиться.");
+        Ok(())
+    }
+
+    fn clear_invitation(&self) {
+        self.invitation.take();
+        self.copy.set_enabled(false);
+        self.host_key.set_text("");
     }
 
     fn refresh_networks(&self) -> Result<()> {
@@ -356,12 +405,14 @@ impl App {
         self.check_viewer.set_enabled(idle);
         self.stop.set_enabled(self.cancel.borrow().is_some());
         self.adapter.set_enabled(idle);
+        self.paste.set_enabled(idle);
         self.address.set_enabled(idle);
         self.viewer_key.set_enabled(idle);
     }
 
     fn stop_session(&self) {
         if let Some(cancel) = self.cancel.take() {
+            self.clear_invitation();
             let _ = cancel.send(());
             self.stop.set_enabled(false);
             self.status.set_text("Завершение сеанса...");
@@ -387,26 +438,28 @@ impl App {
             }
             Update::Prepared => {
                 self.sync_controls();
-                self.status.set_text("Откройте Host на компьютере с экраном, затем введите его адрес и ключ в Viewer.");
+                self.status.set_text("Запустите Host на компьютере с экраном. На втором ПК вставьте IP и ключ или введите их вручную.");
             }
             Update::Confirm(request) => {
                 if self.cancel.borrow().is_some() {
                     request.show(&self.window);
                 }
             }
-            Update::Started(role, key) if self.cancel.borrow().is_some() => {
-                if let Some(key) = key {
-                    self.host_key.set_text(&key);
-                }
-                self.status.set_text(match role {
-                    Role::Host => "Host принимает подключения. Чтобы прекратить показ, нажмите Остановить или закройте окно.",
-                    Role::Viewer => "Viewer запущен. Видео откроется в отдельном окне.",
-                });
+            Update::HostReady(invitation) if self.cancel.borrow().is_some() => {
+                self.host_key.set_text(&invitation.key);
+                self.invitation.replace(Some(invitation));
+                self.copy.set_enabled(true);
+                self.status
+                    .set_text("Host принимает подключения. Скопируйте IP и ключ для Viewer.");
             }
-            Update::Started(..) => {}
+            Update::ViewerReady if self.cancel.borrow().is_some() => {
+                self.status
+                    .set_text("Viewer запущен. Видео откроется в отдельном окне.");
+            }
+            Update::HostReady(_) | Update::ViewerReady => {}
             Update::Finished(result) => {
                 let stopped = self.cancel.take().is_none();
-                self.host_key.set_text("");
+                self.clear_invitation();
                 self.active.set(None);
                 self.sync_controls();
                 match result {

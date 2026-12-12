@@ -12,6 +12,7 @@ path = "src/installed.rs"
 
 [dependencies]
 anyhow.workspace = true
+clipboard-win = "5.5.0"
 screen-bridge-core.workspace = true
 serde.workspace = true
 toml.workspace = true
