@@ -11,11 +11,14 @@ use ipnet::Ipv4Net;
 use native_windows_gui::{self as nwg, Event};
 
 use crate::runtime;
-use crate::session::{interfaces, Role, Session};
+use crate::session::{Role, Session};
+use screen_bridge_portable::{interfaces, Confirmation};
 
 enum Update {
     Prepared,
-    Started(Role),
+    Preferred(Ipv4Net),
+    Started(Role, Option<String>),
+    Confirm(Confirmation),
     Finished(Result<()>),
     Checked(Result<String>),
     Failed(String),
@@ -67,16 +70,29 @@ pub(crate) fn run() -> Result<()> {
         // Диагностика Host доступна и во время показа. Завершаем оба
         // дочерних процесса до выхода, в том числе при закрытии окна.
         thread::scope(|scope| {
+            let preferred = notify.clone();
+            let shared = &runtime;
+            scope.spawn(move || {
+                if let Some(network) = shared.preferred_network() {
+                    preferred(Update::Preferred(network));
+                }
+            });
             for request in requests {
                 match request {
                     Request::Start(session, stop) => {
                         let runtime = &runtime;
                         let finished = notify.clone();
                         let progress = notify.clone();
+                        let prompt = notify.clone();
                         scope.spawn(move || {
                             let role = session.role;
-                            let result =
-                                runtime.run(session, stop, move || progress(Update::Started(role)));
+                            let key = (role == Role::Host).then(|| session.display_key());
+                            let result = runtime.run(
+                                session,
+                                stop,
+                                move |request| prompt(Update::Confirm(request)),
+                                move || progress(Update::Started(role, key)),
+                            );
                             finished(Update::Finished(result));
                         });
                     }
@@ -311,7 +327,7 @@ impl App {
         if host {
             self.viewer_key.set_text("");
         }
-        let key = host.then(|| session.display_key());
+        let lan = host && !session.address.is_loopback();
         let (cancel, stop) = mpsc::channel();
         start
             .send(Request::Start(session, stop))
@@ -319,10 +335,9 @@ impl App {
         self.cancel.replace(Some(cancel));
         self.active.set(Some(role));
         self.sync_controls();
-        if let Some(key) = key {
-            self.host_key.set_text(&key);
-        }
-        self.status.set_text(if host {
+        self.status.set_text(if lan {
+            "Проверка домашней сети и разрешения Windows. Показ еще не начался."
+        } else if host {
             "Запуск Host..."
         } else {
             "Подключение к Host..."
@@ -355,24 +370,54 @@ impl App {
 
     fn update(&self, update: Update) {
         match update {
+            Update::Preferred(preferred) => {
+                if self.active.get().is_none()
+                    && self.adapter.selection() == Some(0)
+                    && self.cancel_check.borrow().is_none()
+                {
+                    if let Some(index) = self
+                        .networks
+                        .borrow()
+                        .iter()
+                        .position(|(_, network)| *network == preferred)
+                    {
+                        self.adapter.set_selection(Some(index + 1));
+                    }
+                }
+            }
             Update::Prepared => {
                 self.sync_controls();
                 self.status.set_text("Откройте Host на компьютере с экраном, затем введите его адрес и ключ в Viewer.");
             }
-            Update::Started(role) if self.cancel.borrow().is_some() => {
+            Update::Confirm(request) => {
+                if self.cancel.borrow().is_some() {
+                    request.show(&self.window);
+                }
+            }
+            Update::Started(role, key) if self.cancel.borrow().is_some() => {
+                if let Some(key) = key {
+                    self.host_key.set_text(&key);
+                }
                 self.status.set_text(match role {
                     Role::Host => "Host принимает подключения. Чтобы прекратить показ, нажмите Остановить или закройте окно.",
                     Role::Viewer => "Viewer запущен. Видео откроется в отдельном окне.",
                 });
             }
-            Update::Started(_) => {}
+            Update::Started(..) => {}
             Update::Finished(result) => {
-                self.cancel.take();
+                let stopped = self.cancel.take().is_none();
                 self.host_key.set_text("");
                 self.active.set(None);
                 self.sync_controls();
                 match result {
+                    _ if stopped => self.status.set_text("Сеанс завершен."),
                     Ok(()) => self.status.set_text("Сеанс завершен."),
+                    Err(error) if error.is::<screen_bridge_core::diagnostics::Finding>() => {
+                        self.status.set_text(
+                            "Показ не начался. Проверьте домашнюю сеть и повторите запуск.",
+                        );
+                        crate::check::show(&self.window, Err(error), false);
+                    }
                     Err(error) => self.status.set_text(&error.to_string()),
                 }
             }

@@ -14,24 +14,31 @@ use serde::Deserialize;
 use crate::diagnostics::{Finding, Level, Role};
 use crate::net::Subnet;
 
+mod access;
 mod rules;
+mod watch;
+
+pub use access::{home_access, private_network, HomeAccess, NetworkIdentity, Permission};
+pub use watch::{watch_private_network, NetworkWatch};
 
 #[derive(Default, Deserialize)]
 struct Snapshot {
     listeners: Option<Vec<String>>,
     network: Option<Network>,
     restricted: Option<bool>,
+    labels: Option<usize>,
     rules: Option<Vec<rules::Rule>>,
 }
 
 #[derive(Deserialize)]
 struct Network {
+    id: String,
     alias: String,
     prefix: u8,
     profile: String,
 }
 
-fn read_snapshot(ip: Ipv4Addr, port: u16) -> Option<Snapshot> {
+fn powershell(ip: Ipv4Addr, port: u16, mode: &str, label: &str) -> Option<Command> {
     let system =
         PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\WindowsPowerShell\v1.0");
     if !system.is_absolute() {
@@ -40,11 +47,13 @@ fn read_snapshot(ip: Ipv4Addr, port: u16) -> Option<Snapshot> {
     let mut command = Command::new(system.join("powershell.exe"));
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command
+    command
         .current_dir(&system)
         .env("PSModulePath", system.join("Modules"))
         .env("SCREENBRIDGE_CHECK_IP", ip.to_string())
         .env("SCREENBRIDGE_CHECK_PORT", port.to_string())
+        .env("SCREENBRIDGE_CHECK_MODE", mode)
+        .env("SCREENBRIDGE_CHECK_LABEL", label)
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -54,9 +63,12 @@ fn read_snapshot(ip: Ipv4Addr, port: u16) -> Option<Snapshot> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    Some(command)
+}
+
+fn read_snapshot(ip: Ipv4Addr, port: u16, mode: &str, label: &str) -> Option<Snapshot> {
+    let mut child = powershell(ip, port, mode, label)?.spawn().ok()?;
 
     // Вычитываем pipe сразу, иначе большой набор правил заблокирует процесс до таймаута.
     let stdout = child.stdout.take()?;
@@ -133,7 +145,7 @@ fn listener(listeners: Option<&[String]>, program: &Path, port: u16) -> Finding 
 
 /// Проверяет локальный порт и правила для выбранного IPv4 и конкретной копии Host.
 pub fn inspect_host(ip: Ipv4Addr, port: u16, program: &Path, subnet: &Subnet) -> Vec<Finding> {
-    let snapshot = read_snapshot(ip, port).unwrap_or_default();
+    let snapshot = read_snapshot(ip, port, "Inspect", "").unwrap_or_default();
     let mut results = vec![listener(snapshot.listeners.as_deref(), program, port)];
     if ip.is_loopback() {
         return results;
@@ -226,7 +238,7 @@ mod tests {
         let lan = crate::net::local_ipv4()
             .unwrap()
             .into_iter()
-            .filter_map(|ip| read_snapshot(ip, 8554))
+            .filter_map(|ip| read_snapshot(ip, 8554, "Inspect", ""))
             .find(|snap| snap.network.is_some())
             .unwrap();
         assert!(lan.rules.is_some());

@@ -998,6 +998,7 @@ dependencies = [
  "glib",
  "gstreamer",
  "gstreamer-rtsp-server",
+ "ipnet",
  "screen-bridge-core",
  "tracing",
 ]
@@ -1013,8 +1014,10 @@ dependencies = [
  "ipnet",
  "native-windows-gui",
  "screen-bridge-core",
+ "serde",
  "sha2",
  "tempfile",
+ "toml",
  "zip",
 ]
 

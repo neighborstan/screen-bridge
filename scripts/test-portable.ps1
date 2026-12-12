@@ -29,11 +29,12 @@ function Assert-PortableExecutable {
 function Get-PortableRuntime {
     $cache = Join-Path -Path $sandbox -ChildPath "ScreenBridge\Portable\runtime"
     $copies = @(Get-ChildItem -LiteralPath $cache -Directory -Force)
-    if ($copies.Count -ne 1 -or $copies[0].Name -cnotmatch "^[0-9a-f]{64}$") {
-        throw "Expected exactly one runtime directory named by the SHA-256 digest."
+    if ($copies.Count -ne 1 -or $copies[0].Name -cne "current" -or
+        ($copies[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a single, stable runtime directory named current."
     }
     $root = $copies[0].FullName
-    foreach ($path in "bin/screen-bridge-host.exe", "bin/screen-bridge-viewer.exe",
+    foreach ($path in ".screenbridge-v1", "bin/screen-bridge-host.exe", "bin/screen-bridge-viewer.exe",
         "bin/vcruntime140.dll", "bin/vcruntime140_1.dll", "bin/msvcp140.dll",
         "libexec/gstreamer-1.0/gst-plugin-scanner.exe", "config/host.example.toml",
         "config/viewer.example.toml", "LICENSE") {

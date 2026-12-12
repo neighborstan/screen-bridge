@@ -1,8 +1,10 @@
 use super::{finding, same_program, Finding, Ipv4Addr, Ipv4Net, Level, Network, Path, Subnet};
+use super::{Permission, Snapshot};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub(super) struct Rule {
+    named: bool,
     program: String,
     profile: String,
     action: String,
@@ -14,19 +16,25 @@ pub(super) struct Rule {
     limited: bool,
 }
 
-fn contains_port(value: &str, port: u16) -> bool {
+fn contains_port(value: &str, port: u16) -> Option<bool> {
     if let Some((start, end)) = value.split_once('-') {
-        return matches!((start.parse::<u16>(), end.parse::<u16>()), (Ok(a), Ok(b)) if (a..=b).contains(&port));
+        let (a, b) = (start.parse::<u16>().ok()?, end.parse::<u16>().ok()?);
+        return (a <= b).then(|| (a..=b).contains(&port));
     }
-    value == "Any" || value.parse() == Ok(port)
+    Some(value == "Any" || value.parse::<u16>().ok()? == port)
 }
 
 fn addresses(value: &str, lan: Ipv4Net) -> Option<(Ipv4Addr, Ipv4Addr)> {
     if let Some((start, end)) = value.split_once('-') {
-        return Some((start.parse().ok()?, end.parse().ok()?));
+        let (a, b) = (start.parse().ok()?, end.parse().ok()?);
+        return (a <= b).then_some((a, b));
     }
     if let Ok(ip) = value.parse::<Ipv4Addr>() {
         return Some((ip, ip));
+    }
+    if let Some((ip, mask)) = value.split_once('/').filter(|(_, mask)| mask.contains('.')) {
+        let net = Ipv4Net::with_netmask(ip.parse().ok()?, mask.parse().ok()?).ok()?;
+        return Some((net.network(), net.broadcast()));
     }
     let net = match value {
         "Any" => Ipv4Net::default(),
@@ -55,12 +63,42 @@ impl Rule {
         program: &Path,
         subnet: &Subnet,
     ) -> Match {
-        if !self.ports.iter().any(|value| contains_port(value, port)) {
+        let mut matched = false;
+        if self.ports.is_empty()
+            || self.program.is_empty()
+            || !matches!(self.protocol.as_str(), "TCP" | "6" | "Any")
+        {
+            return Match::Limited;
+        }
+        for item in &self.ports {
+            let Some(applies) = contains_port(item, port) else {
+                return Match::Limited;
+            };
+            matched |= applies;
+        }
+        if !matched {
             return Match::Unrelated;
         }
         // В снимке остаются только пути к Host и правила для всех программ.
         if self.program != "Any" && !same_program(&self.program, program) {
+            if !Path::new(&self.program).is_absolute() || self.program.contains(['%', '*', '?']) {
+                return Match::Limited;
+            }
             return Match::OtherPath;
+        }
+        if self.local.is_empty()
+            || self.remote.is_empty()
+            || self.interfaces.is_empty()
+            || self
+                .interfaces
+                .iter()
+                .any(|s| s.is_empty() || s.contains(['?', '*']))
+            || self
+                .profile
+                .split(',')
+                .any(|p| !matches!(p.trim(), "Any" | "Private" | "Public" | "Domain"))
+        {
+            return Match::Limited;
         }
         if !self
             .profile
@@ -77,11 +115,13 @@ impl Rule {
             return Match::Limited;
         };
         let mut local = false;
+        let mut exact_local = true;
         for value in &self.local {
             let Some((a, b)) = addresses(value, lan) else {
                 return Match::Limited;
             };
             local |= (a..=b).contains(&ip);
+            exact_local &= a == ip && b == ip;
         }
         if !local {
             return Match::Unrelated;
@@ -114,6 +154,7 @@ impl Rule {
             return Match::Limited;
         }
         if wider
+            || !exact_local
             || self.program == "Any"
             || self.protocol == "Any"
             || self.profile != "Private"
@@ -128,6 +169,72 @@ impl Rule {
         }
         Match::Allow
     }
+}
+
+pub(super) fn permission(
+    snapshot: &Snapshot,
+    network: &Network,
+    ip: Ipv4Addr,
+    port: u16,
+    program: &Path,
+    subnet: &Subnet,
+) -> Result<Permission, Finding> {
+    let review = "Проверьте входящие правила Host в брандмауэре Windows.";
+    let unknown = || {
+        finding(
+            Level::Unknown,
+            "FIREWALL_UNKNOWN",
+            "Нет полных данных о правилах брандмауэра Windows.",
+            review,
+        )
+    };
+    let mut permission = Permission::Missing;
+    let mut limited = false;
+    let mut exact_named = 0;
+    for rule in snapshot.rules.as_ref().ok_or_else(unknown)? {
+        match rule.classify(network, ip, port, program, subnet) {
+            Match::Block => {
+                return Err(finding(
+                    Level::Error,
+                    "FIREWALL_BLOCK",
+                    format!(
+                        "Правило Windows блокирует TCP {port} для части адресов или всей сети."
+                    ),
+                    review,
+                ))
+            }
+            Match::Limited => limited = true,
+            Match::Broad => permission = Permission::Broad,
+            Match::Allow => {
+                exact_named += usize::from(rule.named);
+                if permission != Permission::Broad {
+                    permission = Permission::Allowed;
+                }
+            }
+            Match::OtherPath | Match::Unrelated => {}
+        }
+    }
+    if snapshot.restricted == Some(true) {
+        return Err(finding(
+            Level::Error,
+            "FIREWALL_POLICY",
+            "Политика Windows ограничивает входящие подключения или применение локальных правил.",
+            "Обратитесь к администратору сети.",
+        ));
+    }
+    if limited || snapshot.restricted.is_none() || snapshot.labels.is_none() {
+        return Err(unknown());
+    }
+    // Учитываются также выключенные, исходящие и не попавшие в выборку правила.
+    if snapshot.labels != Some(exact_named) || exact_named > 1 {
+        return Err(finding(
+            Level::Error,
+            "FIREWALL_CONFLICT",
+            "Имя правила Host уже используется с другими параметрами или повторяется.",
+            review,
+        ));
+    }
+    Ok(permission)
 }
 
 pub(super) fn inspect(
@@ -157,7 +264,7 @@ pub(super) fn inspect(
         results.push(finding(
             Level::Warning,
             "FIREWALL_BROAD",
-            format!("Правило для TCP {port} выходит за рамки одного Host, порта, частного профиля или выбранной подсети."),
+            format!("Правило для TCP {port} шире выбранных ограничений по программе, адресу, порту, профилю или подсети."),
             review,
         ));
     }
@@ -200,13 +307,14 @@ mod tests {
 
     fn rule() -> Rule {
         Rule {
+            named: false,
             program: HOST.into(),
             profile: "Private".into(),
             action: "Allow".into(),
             protocol: "TCP".into(),
             ports: vec!["9554".into()],
             interfaces: vec!["Any".into()],
-            local: vec!["Any".into()],
+            local: vec!["192.168.11.45".into()],
             remote: vec!["192.168.10.0/23".into()],
             limited: false,
         }
@@ -214,6 +322,7 @@ mod tests {
 
     fn check(rules: Vec<Rule>) -> Vec<&'static str> {
         let adapter = Network {
+            id: "adapter-test".into(),
             alias: "Ethernet".into(),
             prefix: 23,
             profile: "Private".into(),
@@ -243,6 +352,105 @@ mod tests {
             ..rule()
         };
         assert_eq!(check(vec![rule(), block]), ["FIREWALL_BLOCK"]);
+    }
+
+    fn access(rules: Vec<Rule>, labels: usize) -> Result<Permission, &'static str> {
+        let network = Network {
+            id: "adapter-network".into(),
+            alias: "Wi-Fi".into(),
+            prefix: 23,
+            profile: "Private".into(),
+        };
+        let snapshot = Snapshot {
+            labels: Some(labels),
+            restricted: Some(false),
+            rules: Some(rules),
+            ..Default::default()
+        };
+        permission(
+            &snapshot,
+            &network,
+            Ipv4Addr::new(192, 168, 11, 45),
+            9554,
+            Path::new(HOST),
+            &Subnet::V4("192.168.10.0/23".parse().unwrap()),
+        )
+        .map_err(|e| e.code)
+    }
+
+    #[test]
+    fn permission_requires_complete_program_port_and_address_filters() {
+        let named = Rule {
+            named: true,
+            remote: vec!["192.168.10.0/255.255.254.0".into()],
+            ..rule()
+        };
+        assert_eq!(access(vec![named], 1), Ok(Permission::Allowed));
+        let broad = Rule {
+            local: vec!["Any".into()],
+            ..rule()
+        };
+        assert_eq!(access(vec![broad, rule()], 0), Ok(Permission::Broad));
+        for ambiguous in [
+            Rule {
+                program: "unknown".into(),
+                ..rule()
+            },
+            Rule {
+                ports: vec!["9554".into(), "unknown".into()],
+                ..rule()
+            },
+            Rule {
+                interfaces: vec!["Wi-*".into()],
+                ..rule()
+            },
+            Rule {
+                local: vec![],
+                ..rule()
+            },
+            Rule {
+                remote: vec!["192.168.11.0/24".into()],
+                ..rule()
+            },
+            Rule {
+                limited: true,
+                ..rule()
+            },
+        ] {
+            assert_eq!(access(vec![ambiguous, rule()], 0), Err("FIREWALL_UNKNOWN"));
+        }
+    }
+
+    #[test]
+    fn block_wins_over_broad_rule_and_name_collision() {
+        let stale = || Rule {
+            named: true,
+            program: r"D:\old\screen-bridge-host.exe".into(),
+            ..rule()
+        };
+        assert_eq!(access(vec![stale()], 1), Err("FIREWALL_CONFLICT"));
+        assert_eq!(
+            access(
+                vec![Rule {
+                    named: true,
+                    ..rule()
+                }],
+                2
+            ),
+            Err("FIREWALL_CONFLICT")
+        );
+        let broad = Rule {
+            program: "Any".into(),
+            ..rule()
+        };
+        let block = Rule {
+            action: "Block".into(),
+            ..rule()
+        };
+        assert_eq!(
+            access(vec![broad, stale(), block], 1),
+            Err("FIREWALL_BLOCK")
+        );
     }
 
     #[test]

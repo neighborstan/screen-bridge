@@ -1,5 +1,6 @@
 @echo off
 setlocal
+set "SCREENBRIDGE_HOME_ONLY=1"
 set "PATH=%~dp0;%SystemRoot%\System32;%SystemRoot%"
 
 echo ScreenBridge Host

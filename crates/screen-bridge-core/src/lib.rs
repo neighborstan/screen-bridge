@@ -10,7 +10,8 @@ pub mod config;
 /// Проверка подключения без запуска показа экрана.
 pub mod diagnostics;
 
-mod windows_network;
+/// Профиль Windows и действующие правила для выбранного адаптера.
+pub mod windows_network;
 
 /// Настройка логов для stdout и файлов.
 pub mod logging;
